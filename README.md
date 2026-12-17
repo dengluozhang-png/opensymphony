@@ -61,22 +61,35 @@ git clone https://github.com/lawcontinue/opensymphony.git
 cd opensymphony
 pip install -e ".[dev]"
 
-# Run tests (377 passing)
-pytest
+# Run tests (offline subset; add -m network for the live-LLM ones)
+pytest -m "not network"
 
 # Start the API server
-python -m opensymphony.gateway.http
+python -m opensymphony.kernel
 ```
 
-The server listens on `0.0.0.0:8000` by default. To customize:
+The gateway binds `0.0.0.0:8000` by default. Customize host/port with flags:
 
 ```bash
-# Custom host/port
-GATEWAY_HOST=127.0.0.1 GATEWAY_PORT=18792 python -m opensymphony.gateway.http
+python -m opensymphony.kernel --host 127.0.0.1 --port 18792
 
-# Run with uvicorn directly (more control)
-pip install "uvicorn[standard]"
-uvicorn opensymphony.gateway.http:create_app --factory --host 127.0.0.1 --port 18792
+# Other flags: --souls-dir, --data-dir, --log-level, --routing-preset
+```
+
+`--routing-preset` picks the provider routing table: `default` (cloud
+providers) or `r1` (Mac-mini / mlx_lm primary).
+
+Serving the app under uvicorn directly is possible, but **not** with
+`--factory`: `create_app()` takes a live kernel, so the factory form is
+invoked with no arguments and fails. Build the app explicitly instead:
+
+```python
+from opensymphony.kernel import SymphonyKernel
+from opensymphony.gateway.http import create_app
+
+kernel = SymphonyKernel(souls_dir="souls", data_dir="data")
+kernel.start()
+app = create_app(kernel)      # hand `app` to uvicorn
 ```
 
 ### Gateway Endpoints (excerpt)
@@ -92,29 +105,34 @@ uvicorn opensymphony.gateway.http:create_app --factory --host 127.0.0.1 --port 1
 | `GET`  | `/telemetry/summary` | today's LLM/tool/error counters |
 | `GET`  | `/skills` | skills registry |
 
-For the full endpoint list, see `gateway/http.py` — every handler is decorated
-with `@app.get` or `@app.post` near the top of the file.
+For the full endpoint list, see `opensymphony/gateway/http.py` — every handler
+is decorated with `@app.get` / `@app.post` / `@app.delete`.
 
 ### Provider configuration
 
-The gateway picks up LLM credentials from environment variables:
+The gateway picks up LLM credentials from environment variables
+(`opensymphony/llm/router.py` → `create_router_from_env()`):
 
 ```bash
-export MIMO_API_KEY=...        # or any other provider
-export DEEPSEEK_API_KEY=...
-export MOONSHOT_API_KEY=...
-export ZHIPU_API_KEY=...
-export MINIMAX_API_KEY=...
-export OPENAI_API_KEY=...
+export MIMO_API_KEY=...        # MiMo
+export DEEPSEEK_API_KEY=...    # DeepSeek
+export MOONSHOT_API_KEY=...    # Kimi / Moonshot
+export ZHIPU_API_KEY=...       # GLM / Zhipu
+export MINIMAX_API_KEY=...     # MiniMax
 
-# Optional: override the default model per provider
-export MIMO_MODEL=mimo-v2.5
-export DEEPSEEK_MODEL=deepseek-chat
-export MINIMAX_MODEL=MiniMax-M3
+# Optional: point a provider at a different endpoint
+export MIMO_BASE_URL=https://token-plan-cn.xiaomimimo.com/v1
+
+# Optional: local OpenAI-compatible server
+export LOCAL_LLM_URL=http://localhost:8080
+export ENABLE_LOCAL_LLM=1     # register it even when it is not up yet
+
+# Optional: remote mlx_lm server (R1 profile)
+export R1_LLM_URL=http://your-mac-mini:8080
 ```
 
-See `opensymphony/llm/router.py` `create_router_from_env()` for the full
-provider list.
+Only providers with a key (or an explicit URL) are registered, so the router
+does not log connection-refused noise for providers you have not configured.
 
 ### Example: Define a Soul
 
