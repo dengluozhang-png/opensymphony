@@ -21,12 +21,12 @@ def story_dir(tmp_path):
     for tf in TruthFile:
         f = tmp_path / f"{tf.value}.json"
         if tf == TruthFile.CURRENT_STATE:
-            f.write_text(json.dumps({"chapter": 5}))
+            f.write_text(json.dumps({"chapter": 5}), encoding="utf-8")
         elif tf == TruthFile.PENDING_HOOKS:
-            f.write_text(json.dumps({"hooks": []}))
+            f.write_text(json.dumps({"hooks": []}), encoding="utf-8")
         # No WORLD_BUILDING enum member
         else:
-            f.write_text(json.dumps({}))
+            f.write_text(json.dumps({}), encoding="utf-8")
     return tmp_path
 
 
@@ -386,7 +386,7 @@ class TestFullCycle:
     def test_build_write_prompt(self, tmp_path):
         for tf in TruthFile:
             f = tmp_path / f"{tf.value}.json"
-            f.write_text(json.dumps({}))
+            f.write_text(json.dumps({}), encoding="utf-8")
         truth = TruthFiles(tmp_path)
         truth.load()
         pipe = NovelPipeline(truth)
@@ -397,7 +397,7 @@ class TestFullCycle:
     def test_build_revise_prompt(self, tmp_path, sample_chapter):
         for tf in TruthFile:
             f = tmp_path / f"{tf.value}.json"
-            f.write_text(json.dumps({}))
+            f.write_text(json.dumps({}), encoding="utf-8")
         truth = TruthFiles(tmp_path)
         truth.load()
         auditor = NovelAuditor(truth=truth)

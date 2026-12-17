@@ -23,7 +23,7 @@ def story_dir(tmp_path):
             "status": "健康",
             "position": "律所",
         },
-    }, ensure_ascii=False))
+    }, ensure_ascii=False), encoding="utf-8")
 
     # pending_hooks.json
     (state_dir / "pending_hooks.json").write_text(json.dumps({
@@ -31,7 +31,7 @@ def story_dir(tmp_path):
             {"hook_id": "h001", "content": "张正失踪", "status": "open", "start_chapter": 1},
             {"hook_id": "h002", "content": "符文印记", "status": "progressing", "start_chapter": 1},
         ]
-    }, ensure_ascii=False))
+    }, ensure_ascii=False), encoding="utf-8")
 
     # character_matrix.json
     (state_dir / "character_matrix.json").write_text(json.dumps({
@@ -39,11 +39,11 @@ def story_dir(tmp_path):
             {"name": "张律", "role": "主角", "cultivation": "练气三层"},
             {"name": "苏瑶", "role": "助手", "cultivation": "练气六层"},
         ]
-    }, ensure_ascii=False))
+    }, ensure_ascii=False), encoding="utf-8")
 
     # Empty files for the rest
     for tf in ["particle_ledger", "chapter_summaries", "subplot_board", "emotional_arcs"]:
-        (state_dir / f"{tf}.json").write_text("{}")
+        (state_dir / f"{tf}.json").write_text("{}", encoding="utf-8")
 
     return tmp_path
 

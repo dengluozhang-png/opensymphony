@@ -27,8 +27,8 @@ def mock_router():
 
 @pytest.fixture
 def tmp_souls_dir(tmp_path):
-    (tmp_path / "alice.txt").write_text("be alice")
-    (tmp_path / "bob.txt").write_text("be bob")
+    (tmp_path / "alice.txt").write_text("be alice", encoding="utf-8")
+    (tmp_path / "bob.txt").write_text("be bob", encoding="utf-8")
     return tmp_path
 
 

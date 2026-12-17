@@ -13,15 +13,15 @@ from opensymphony.apps.novel.truth_files import TruthFile, TruthFiles
 def story_dir(tmp_path):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    (state_dir / "current_state.json").write_text(json.dumps({"chapter": 1, "location": "密林"}))
+    (state_dir / "current_state.json").write_text(json.dumps({"chapter": 1, "location": "密林"}), encoding="utf-8")
     (state_dir / "pending_hooks.json").write_text(json.dumps({
         "hooks": [
             {"hook_id": "h001", "content": "穿越原因", "status": "open", "start_chapter": 1},
         ]
-    }))
+    }), encoding="utf-8")
     for tf in ["character_matrix", "particle_ledger", "chapter_summaries",
                "subplot_board", "emotional_arcs"]:
-        (state_dir / f"{tf}.json").write_text("{}")
+        (state_dir / f"{tf}.json").write_text("{}", encoding="utf-8")
     return tmp_path
 
 

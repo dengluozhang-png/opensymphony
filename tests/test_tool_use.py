@@ -84,7 +84,7 @@ class TestFileTools:
         assert r["success"] is False
 
     def test_list_dir(self, tmp_path):
-        (tmp_path / "a.txt").write_text("x")
+        (tmp_path / "a.txt").write_text("x", encoding="utf-8")
         (tmp_path / "sub").mkdir()
         r = ListDirTool().execute({"path": str(tmp_path)})
         assert r["success"] is True

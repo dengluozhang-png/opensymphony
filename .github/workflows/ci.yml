@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Python UTF-8 mode. The Windows runner's default encoding is cp1252, which
+  # cannot represent the Chinese content these fixtures write; UTF-8 mode
+  # makes the default encoding UTF-8 (PEP 686 makes this the default in
+  # Python 3.15). The library itself always writes UTF-8 explicitly.
+  PYTHONUTF8: "1"
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

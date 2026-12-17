@@ -11,7 +11,7 @@ def kernel(tmp_path):
     souls_dir.mkdir()
     for name in ("default", "themis", "code", "reflector", "screenwriter", "drama_director"):
         (souls_dir / f"{name}.yaml").write_text(
-            f"id: {name}\nname: {name}\narchetype: test\nthinking_framework: test\n")
+            f"id: {name}\nname: {name}\narchetype: test\nthinking_framework: test\n", encoding="utf-8")
     k = SymphonyKernel(souls_dir=souls_dir, data_dir=tmp_path / "data")
     k.start()
     return k

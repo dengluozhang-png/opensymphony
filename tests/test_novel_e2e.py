@@ -130,14 +130,14 @@ def story_dir(tmp_path):
                 "chapter": 1,
                 "current_location": "苍梧山密林",
                 "active_characters": ["张律", "李老者"],
-            }))
+            }), encoding="utf-8")
         elif tf == TruthFile.PENDING_HOOKS:
             f.write_text(json.dumps({
                 "hooks": [
                     {"id": "h1", "content": "张律穿越原因", "status": "open", "start_chapter": 1},
                     {"id": "h2", "content": "天机宗考核", "status": "open", "start_chapter": 1},
                 ]
-            }))
+            }), encoding="utf-8")
         elif tf == TruthFile.CHARACTER_MATRIX:
             f.write_text(json.dumps({
                 "张律": {
@@ -152,9 +152,9 @@ def story_dir(tmp_path):
                     "background": "苍梧山散修",
                     "abilities": ["《归元诀》", "疗伤丹"],
                 },
-            }))
+            }), encoding="utf-8")
         else:
-            f.write_text(json.dumps({}))
+            f.write_text(json.dumps({}), encoding="utf-8")
     return tmp_path
 
 

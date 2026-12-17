@@ -12,13 +12,13 @@ def kernel(tmp_path):
     souls_dir.mkdir()
     # Create minimal test souls
     (souls_dir / "themis.yaml").write_text(
-        "id: themis\nname: Themis\narchetype: test\nthinking_framework: test\n")
+        "id: themis\nname: Themis\narchetype: test\nthinking_framework: test\n", encoding="utf-8")
     (souls_dir / "code.yaml").write_text(
-        "id: code\nname: Code\narchetype: programmer\nthinking_framework: test\n")
+        "id: code\nname: Code\narchetype: programmer\nthinking_framework: test\n", encoding="utf-8")
     (souls_dir / "reflector.yaml").write_text(
-        "id: reflector\nname: Reflector\narchetype: reflector\nthinking_framework: test\n")
+        "id: reflector\nname: Reflector\narchetype: reflector\nthinking_framework: test\n", encoding="utf-8")
     (souls_dir / "default.yaml").write_text(
-        "id: default\nname: Default\narchetype: default\nthinking_framework: test\n")
+        "id: default\nname: Default\narchetype: default\nthinking_framework: test\n", encoding="utf-8")
     k = SymphonyKernel(souls_dir=souls_dir, data_dir=tmp_path / "data")
     k.start()
     return k
