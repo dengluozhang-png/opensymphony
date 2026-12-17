@@ -523,7 +523,23 @@ class Agent:
 
     @staticmethod
     def _parse_tool_call(text: str) -> dict | None:
-        """Extract TOOL_CALL JSON from assistant response."""
+        """Extract TOOL_CALL JSON from assistant response.
+
+        LLM-emitted tool calls often contain raw backslashes (Windows paths,
+        regex, LaTeX) that are not valid JSON escapes. Three strategies are
+        tried, in order:
+
+        1. Strict JSON parse.
+        2. If strict parse succeeds but the result contains control
+           characters (\\n, \\t, \\f, \\b, \\r decoded from escapes), retry
+           with *every* backslash treated literally. A Windows path such as
+           ``C:\\Users\\foo\\bar.txt`` is valid JSON that decodes to
+           formfeed/backspace characters — silently corrupting the path —
+           so the literal interpretation is preferred whenever it exists.
+        3. Repair only *invalid* escape sequences (``\\d``, ``\\w``,
+           ``\\alpha`` ...) into literal backslashes, leaving valid JSON
+           escapes untouched.
+        """
         marker = "TOOL_CALL:"
         idx = text.find(marker)
         if idx < 0:
@@ -541,18 +557,59 @@ class Agent:
                 depth -= 1
             if depth == 0:
                 candidate = json_str[brace_start:i + 1]
-                try:
-                    return json.loads(candidate)
-                except (json.JSONDecodeError, ValueError):
-                    # Fallback: fix invalid JSON escape sequences
-                    # (e.g. \d, \w, \alpha from regex/LaTeX/paths)
-                    import re as _re
-                    fixed = _re.sub(r'\\([^"\\\/bfnrtu])', r'\\\\\1', candidate)
-                    try:
-                        return json.loads(fixed)
-                    except (json.JSONDecodeError, ValueError):
-                        return None
+                return Agent._parse_candidate(candidate)
         return None
+
+    @staticmethod
+    def _parse_candidate(candidate: str) -> dict | None:
+        """Parse a TOOL_CALL JSON candidate, tolerating raw backslashes."""
+        import re as _re
+
+        def _has_control_chars(obj) -> bool:
+            if isinstance(obj, str):
+                return any(ord(c) < 0x20 and c not in "\t\n\r" for c in obj)
+            if isinstance(obj, dict):
+                return any(_has_control_chars(v) for v in obj.values())
+            if isinstance(obj, list):
+                return any(_has_control_chars(v) for v in obj)
+            return False
+
+        def _literal_parse(text: str) -> dict | None:
+            # Every backslash becomes a literal backslash (\\ -> \\\\ in JSON).
+            try:
+                return json.loads(text.replace("\\", "\\\\"))
+            except (json.JSONDecodeError, ValueError):
+                return None
+
+        # 1) strict parse
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+
+        if parsed is not None:
+            # 2) strict parse succeeded but produced control characters from
+            #    escapes like \f / \b inside a path — prefer the literal
+            #    interpretation when it also parses.
+            if _has_control_chars(parsed):
+                literal = _literal_parse(candidate)
+                if literal is not None:
+                    return literal
+            return parsed
+
+        # 3) strict parse failed. Before repairing, try the fully literal
+        #    interpretation: it yields the exact path/regex/LaTeX text the
+        #    model meant, without any escape interpretation.
+        literal = _literal_parse(candidate)
+        if literal is not None:
+            return literal
+
+        # 4) repair invalid escapes only (regex / LaTeX / paths)
+        fixed = _re.sub(r'\\(?![\\/"bfnrtu])', r'\\\\', candidate)
+        try:
+            return json.loads(fixed)
+        except (json.JSONDecodeError, ValueError):
+            return None
 
     def send_message(self, receiver: str, content: Any, msg_type: MessageType = MessageType.REQUEST) -> list[Any]:
         """Send a message to another agent via event bus."""

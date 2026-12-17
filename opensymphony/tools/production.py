@@ -93,6 +93,26 @@ TOOL_SCHEMAS = {
             },
         },
     },
+    "search_corpus": {
+        "type": "function",
+        "function": {
+            "name": "search_corpus",
+            "description": "Recursive literal/regex search across a directory; returns matches with context lines.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory to search recursively"},
+                    "pattern": {"type": "string", "description": "Text or regex to find"},
+                    "regex": {"type": "boolean", "description": "Treat pattern as a regular expression", "default": False},
+                    "glob": {"type": "string", "description": "Only search files matching this glob (e.g. '*.py')"},
+                    "context": {"type": "integer", "description": "Lines of context around each match", "default": 2},
+                    "max_results": {"type": "integer", "description": "Maximum number of matches to return", "default": 50},
+                    "case_sensitive": {"type": "boolean", "description": "Case-sensitive literal search", "default": True},
+                },
+                "required": ["path", "pattern"],
+            },
+        },
+    },
     "legal_review": {
         "type": "function",
         "function": {
@@ -526,6 +546,116 @@ class ListDirTool:
         return {"healthy": True, "details": "list_dir ready"}
 
 
+class SearchCorpusTool:
+    """Recursive literal/regex search across a directory tree.
+
+    Zero external dependencies (stdlib only). Returns matches with context
+    lines so an agent can locate definitions, usages and TODOs without
+    reading whole files.
+    """
+
+    name = "search_corpus"
+    description = (
+        "Recursive literal/regex search across a directory; returns matches "
+        "with context lines. Params: {path: str, pattern: str, regex?: bool, "
+        "glob?: str, context?: int, max_results?: int, case_sensitive?: bool}"
+    )
+
+    MAX_FILE_BYTES = 2_000_000
+    SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv",
+                 "venv", ".mypy_cache", ".pytest_cache", "dist", "build", ".idea"}
+
+    def execute(self, params: dict) -> dict:
+        path = params.get("path", "")
+        pattern = params.get("pattern", "")
+        if not path:
+            return {"success": False, "error": "path is required"}
+        if not pattern:
+            return {"success": False, "error": "pattern is required"}
+
+        root = Path(path)
+        if not root.exists():
+            return {"success": False, "error": f"Path not found: {path}"}
+        if root.is_file():
+            files = [root]
+        else:
+            files = self._collect_files(root)
+
+        glob = params.get("glob") or ""
+        if glob:
+            files = [f for f in files if f.match(glob) or f.name.endswith(glob.lstrip("*"))]
+
+        use_regex = bool(params.get("regex"))
+        case_sensitive = params.get("case_sensitive", True)
+        context = max(0, int(params.get("context", 2) or 0))
+        max_results = max(1, int(params.get("max_results", 50) or 50))
+
+        try:
+            if use_regex:
+                flags = 0 if case_sensitive else re.IGNORECASE
+                matcher = re.compile(pattern, flags)
+                match_one = matcher.search
+            elif case_sensitive:
+                match_one = lambda line: pattern in line
+            else:
+                lowered = pattern.lower()
+                match_one = lambda line: lowered in line.lower()
+        except re.error as e:
+            return {"success": False, "error": f"Invalid regex: {e}"}
+
+        matches: list[dict[str, Any]] = []
+        truncated = False
+        for f in files:
+            if len(matches) >= max_results:
+                truncated = True
+                break
+            try:
+                if f.stat().st_size > self.MAX_FILE_BYTES:
+                    continue
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                continue
+            for idx, line in enumerate(lines, 1):
+                if not match_one(line):
+                    continue
+                lo = max(0, idx - 1 - context)
+                hi = min(len(lines), idx + context)
+                matches.append({
+                    "path": str(f),
+                    "line": idx,
+                    "text": line[:500],
+                    "context": [l[:500] for l in lines[lo:hi]],
+                })
+                if len(matches) >= max_results:
+                    truncated = True
+                    break
+            if truncated:
+                break
+
+        return {
+            "success": True,
+            "result": {
+                "matches": matches,
+                "count": len(matches),
+                "files_scanned": len(files),
+                "truncated": truncated,
+                "pattern": pattern,
+                "path": str(root),
+            },
+        }
+
+    def _collect_files(self, root: Path) -> list[Path]:
+        out: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in self.SKIP_DIRS and not d.startswith(".git")]
+            for name in filenames:
+                out.append(Path(dirpath) / name)
+        return out
+
+    def healthcheck(self) -> dict:
+        return {"healthy": True, "details": "search_corpus ready"}
+
+
 # ── Registry ──────────────────────────────────────────────────────────
 
 # All pre-approved tool instances
@@ -536,7 +666,8 @@ def register_all() -> dict[str, str]:
     """Register all production tools. Returns {name: description}."""
     tools = [JimengImageTool(), MimoTextGenTool(), LegalReviewTool(),
              QualityCheckTool(), PromptExtractTool(), CharacterCardTool(),
-             FileReadTool(), FileWriteTool(), FileEditTool(), ListDirTool()]
+             FileReadTool(), FileWriteTool(), FileEditTool(), ListDirTool(),
+             SearchCorpusTool()]
     for t in tools:
         PRODUCTION_TOOLS[t.name] = t
         logger.info(f"Registered production tool: {t.name}")
