@@ -35,6 +35,10 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    # starlette>=1.6 TestClient backend (httpx2); the runtime `httpx` pin is
+    # only a deprecated fallback for it.
+    "httpx2>=2.0",
+    "ruff>=0.6",
 ]
 
 [tool.setuptools.packages.find]
@@ -43,6 +47,10 @@ include = ["opensymphony*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "network: tests that call a live external LLM API (need credentials; excluded from the offline CI gate)",
+]
 
 [tool.ruff]
 target-version = "py311"

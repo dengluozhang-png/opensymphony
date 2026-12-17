@@ -14,6 +14,11 @@ Source: Crucible #20, ADR-247.
 import pytest
 from opensymphony.intent_bridge import IntentBridge, IntentResult
 
+# These tests call a live LLM provider (the Intent Bridge has no mock layer),
+# so they need valid credentials and a reachable endpoint. They are excluded
+# from the offline CI gate — run them with `pytest -m network`.
+pytestmark = pytest.mark.network
+
 # ── Test Inputs: 10 fuzzy human messages covering various scenarios ──
 
 TEST_INPUTS = [
