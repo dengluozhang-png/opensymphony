@@ -565,13 +565,32 @@ class Agent:
         """Parse a TOOL_CALL JSON candidate, tolerating raw backslashes."""
         import re as _re
 
-        def _has_control_chars(obj) -> bool:
+        # Control characters that an intended path can never contain
+        # (formfeed, backspace and friends).
+        _HARD_CONTROL = ("\t", "\n", "\r")
+        # A drive-letter (X:\) or UNC (\\host) prefix anywhere in the raw
+        # text marks it as carrying a Windows path.
+        _PATH_PREFIX = _re.compile(r'[A-Za-z]:\\|\\\\')
+
+        def _strings_with(obj, chars):
             if isinstance(obj, str):
-                return any(ord(c) < 0x20 and c not in "\t\n\r" for c in obj)
+                if any(c in chars for c in obj):
+                    yield obj
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    yield from _strings_with(v, chars)
+            elif isinstance(obj, list):
+                for v in obj:
+                    yield from _strings_with(v, chars)
+
+        def _has_hard_control_chars(obj) -> bool:
+            """Any control character except tab/newline/carriage-return."""
+            if isinstance(obj, str):
+                return any(ord(c) < 0x20 and c not in _HARD_CONTROL for c in obj)
             if isinstance(obj, dict):
-                return any(_has_control_chars(v) for v in obj.values())
+                return any(_has_hard_control_chars(v) for v in obj.values())
             if isinstance(obj, list):
-                return any(_has_control_chars(v) for v in obj)
+                return any(_has_hard_control_chars(v) for v in obj)
             return False
 
         def _literal_parse(text: str) -> dict | None:
@@ -581,6 +600,25 @@ class Agent:
             except (json.JSONDecodeError, ValueError):
                 return None
 
+        def _prefers_literal(strict_parsed: dict) -> bool:
+            """Should the literal reading replace a successful strict parse?
+
+            Yes when the strict parse decoded escapes into characters a path
+            cannot contain:
+
+            - any control character other than \\t / \\n / \\r always
+              switches to the literal reading (\\f, \\b in a path);
+            - \\t / \\n / \\r switch to the literal reading only when the
+              raw text carries a Windows path prefix (drive letter or UNC).
+              A plain message such as "line1\\nline2" keeps its real newline.
+            """
+            if _has_hard_control_chars(strict_parsed):
+                return True
+            soft_hits = list(_strings_with(strict_parsed, "".join(_HARD_CONTROL)))
+            if not soft_hits:
+                return False
+            return bool(_PATH_PREFIX.search(candidate))
+
         # 1) strict parse
         try:
             parsed = json.loads(candidate)
@@ -588,10 +626,10 @@ class Agent:
             parsed = None
 
         if parsed is not None:
-            # 2) strict parse succeeded but produced control characters from
-            #    escapes like \f / \b inside a path — prefer the literal
-            #    interpretation when it also parses.
-            if _has_control_chars(parsed):
+            # 2) strict parse succeeded but decoded escapes into characters
+            #    a path cannot contain — prefer the literal interpretation
+            #    (e.g. C:\temp decoding to C:<TAB>emp).
+            if _prefers_literal(parsed):
                 literal = _literal_parse(candidate)
                 if literal is not None:
                     return literal

@@ -10,12 +10,21 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# SSL context that doesn't verify self-signed certs (for restricted networks)
+# SSL context for provider calls.
+#
+# Certificate verification is ON by default: disabling it exposes every API
+# key and prompt to a TLS-intercepting proxy. It can only be turned off with
+# an explicit opt-in, for networks that legitimately intercept TLS.
 def _ssl_ctx():
     import ssl
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if os.environ.get("LLM_INSECURE_SKIP_TLS_VERIFY", "").lower() in ("1", "true", "yes"):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        logger.warning(
+            "TLS certificate verification disabled (LLM_INSECURE_SKIP_TLS_VERIFY) — "
+            "API keys and prompts are exposed to whoever intercepts the connection"
+        )
     return ctx
 
 # Default routing table: task_type → ordered list of (provider, model)

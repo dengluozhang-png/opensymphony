@@ -3,6 +3,8 @@
 # 运行方式: bash symphony-framework/scripts/deploy_persistence.sh
 
 set -e
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 # SSH credentials loaded from external file (not committed to git)
 if [ -f "$SCRIPT_DIR/.deploy_env" ]; then
     source "$SCRIPT_DIR/.deploy_env"
@@ -10,9 +12,13 @@ else
     echo "❌ Missing .deploy_env (see .deploy_env.example)"
     exit 1
 fi
-SSH_5060="sshpass -p '2129482' ssh -o StrictHostKeyChecking=no administrator@192.168.1.100"
-SCP_5060="sshpass -p '2129482' scp -o StrictHostKeyChecking=no"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Both connection strings must come from .deploy_env — they used to be
+# hardcoded here with a plaintext password (which is why the file leaked).
+: "${SSH_R1:?set SSH_R1 in .deploy_env (see .deploy_env.example)}"
+: "${SCP_R1:?set SCP_R1 in .deploy_env (see .deploy_env.example)}"
+: "${SSH_5060:?set SSH_5060 in .deploy_env (see .deploy_env.example)}"
+: "${SCP_5060:?set SCP_5060 in .deploy_env (see .deploy_env.example)}"
 
 echo "=== 节点持久化部署 ==="
 echo ""

@@ -16,10 +16,41 @@ import os
 import time
 from pathlib import Path
 
+from ...utils.cli_path import not_found_hint, resolve_dreamina_cli
+from ...utils.http_download import download_to
+from ...utils.pathsafe import is_within, safe_path_component
 from .quality_gate import QualityGate
 from .task_queue import Task, TaskQueue, TaskState, TaskTier, TaskType
 
 logger = logging.getLogger("symphony.apps.factory.content_factory")
+
+# Kept as an alias: earlier revisions of this module owned the helper.
+_safe_path_component = safe_path_component
+
+# ── Output root resolution ───────────────────────────────────────
+#
+# The factory used to hardcode "E:\novel_output", which is a path that only
+# exists on one machine — on any other platform it silently became a
+# relative directory literally named "E:\novel_output". Resolution is now:
+#   1. NOVEL_OUTPUT_DIR environment variable
+#   2. the legacy E:\novel_output location, when that drive is present
+#   3. ~/novel_output
+
+_LEGACY_DRIVE = Path("E:/")
+_LEGACY_OUTPUT_ROOT = Path("E:/novel_output")
+
+
+def default_output_root() -> str:
+    """Resolve the factory's output/media root."""
+    env = os.environ.get("NOVEL_OUTPUT_DIR", "").strip()
+    if env:
+        return env
+    # The legacy location is keyed on the drive being present, not on the
+    # folder: the folder is created on demand, and keying on it would
+    # silently relocate the output the moment somebody deletes it.
+    if _LEGACY_DRIVE.exists():
+        return str(_LEGACY_OUTPUT_ROOT)
+    return str(Path.home() / "novel_output")
 
 
 # ── Genre → Soul mapping ────────────────────────────────────────
@@ -137,10 +168,8 @@ class FactoryLLM:
 class MediaGenerator:
     """Generate images via Jimeng, videos via Seedance."""
 
-    DREAMINA_PATH = r"C:\Users\Administrator\.dreamina_cli\bin\dreamina.exe"
-
-    def __init__(self, media_root: str = r"E:\novel_output"):
-        self.media_root = Path(media_root)
+    def __init__(self, media_root: str | None = None):
+        self.media_root = Path(media_root) if media_root else Path(default_output_root())
         self.media_root.mkdir(parents=True, exist_ok=True)
 
     def generate_image(self, prompt: str, task_id: str, scene_id: str = "01",
@@ -148,11 +177,22 @@ class MediaGenerator:
         """Generate a single image via Jimeng CLI."""
         import subprocess
 
-        out_dir = self.media_root / task_id
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"{task_id}_{scene_id}.png"
+        cli_path = resolve_dreamina_cli()
+        if not cli_path or not os.path.isfile(cli_path):
+            where = cli_path or "dreamina"
+            return {"url": "", "path": "", "scene_id": scene_id,
+                    "error": f"CLI not found: {where} — {not_found_hint('DREAMINA_CLI')}"}
 
-        cmd = [self.DREAMINA_PATH, "text2image",
+        # The task id comes from a queue file and is used as a directory name,
+        # so it is reduced to a single safe path component first. The scene id
+        # is part of the file name and is sanitised the same way.
+        safe_task_id = _safe_path_component(task_id)
+        safe_scene_id = _safe_path_component(scene_id, fallback="01")
+        out_dir = self.media_root / safe_task_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{safe_task_id}_{safe_scene_id}.png"
+
+        cmd = [cli_path, "text2image",
                "--prompt", prompt[:500],
                "--ratio", "16:9",
                "--model_version", "5.0",
@@ -174,8 +214,7 @@ class MediaGenerator:
                 pass
 
             if image_url and out_dir:
-                import urllib.request
-                urllib.request.urlretrieve(image_url, str(out_path))
+                download_to(image_url, out_path)
                 return {"url": image_url, "path": str(out_path), "scene_id": scene_id}
             elif image_url:
                 return {"url": image_url, "path": "", "scene_id": scene_id}
@@ -223,14 +262,14 @@ class ContentFactory:
     """Main factory orchestrator. Processes task queue continuously."""
 
     def __init__(self, queue_file: str | Path,
-                 media_root: str = r"E:\novel_output",
-                 output_root: str = r"E:\novel_output",
+                 media_root: str | None = None,
+                 output_root: str | None = None,
                  max_output_gb: float = 5.0):
         self.queue = TaskQueue(Path(queue_file))
         self.llm = FactoryLLM()
         self.quality = QualityGate()
         self.media = MediaGenerator(media_root=media_root)
-        self.output_root = Path(output_root)
+        self.output_root = Path(output_root) if output_root else Path(default_output_root())
         self.max_output_bytes = int(max_output_gb * 1024**3)
         self._running = False
 
@@ -249,7 +288,7 @@ class ContentFactory:
                  seed_material: str = "", task_type: str = "article",
                  **kwargs) -> Task:
         """Create a task from a seed topic."""
-        task_id = f"{genre}_{int(time.time())}_{abs(hash(topic)) % 10000:04d}"
+        task_id = f"{_safe_path_component(genre, 'general')}_{int(time.time())}_{abs(hash(topic)) % 10000:04d}"
         task = Task(
             id=task_id, topic=topic, genre=genre,
             task_type=TaskType(task_type),
@@ -353,8 +392,12 @@ class ContentFactory:
         # Add AI label
         final_text = text + AI_LABEL
 
-        # Save text
-        out_dir = Path(task.output_dir or self.output_root / task.id)
+        # Save text. task.output_dir comes from the queue file, i.e. from an
+        # untrusted source — it is honoured only when it resolves inside the
+        # configured output root; otherwise the task-id directory is used.
+        out_dir = self.output_root / _safe_path_component(task.id)
+        if task.output_dir and is_within(task.output_dir, self.output_root):
+            out_dir = Path(task.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         text_path = out_dir / "article.md"
         text_path.write_text(final_text, encoding="utf-8")
@@ -452,8 +495,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="Symphony Content Factory")
     parser.add_argument("--queue", type=Path, default=Path("tasks/factory_tasks.json"))
-    parser.add_argument("--media-root", default=r"E:\novel_output")
-    parser.add_argument("--output-root", default=r"E:\novel_output")
+    parser.add_argument("--media-root", default=None)
+    parser.add_argument("--output-root", default=None)
     parser.add_argument("--max-tasks", type=int, default=0)
     parser.add_argument("--seed", type=str, help="Quick seed: topic to create task")
     parser.add_argument("--genre", default="general")

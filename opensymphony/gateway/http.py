@@ -14,6 +14,11 @@ from pydantic import BaseModel
 
 logger = logging.getLogger("symphony.gateway")
 
+try:
+    from .. import __version__ as _pkg_version
+except ImportError:  # pragma: no cover - running as a loose module
+    _pkg_version = "unknown"
+
 
 # ── P0-3: API Key authentication ──────────────────────────────────
 
@@ -110,7 +115,7 @@ def create_app(kernel: Any):
 
     app = FastAPI(
         title="Symphony Framework",
-        version="0.1.0",
+        version=_pkg_version,
         description="Multi-agent framework with governance, soul, and self-evolution",
     )
 
@@ -433,7 +438,7 @@ def create_app(kernel: Any):
                     "id": uuid.uuid4().hex[:12], "source": "symphony",
                     "target": "client", "type": "event",
                     "action": "connected",
-                    "payload": {"conn_id": conn_id, "version": "0.1.0"},
+                    "payload": {"conn_id": conn_id, "version": _pkg_version},
                 }, ensure_ascii=False)
                 await websocket.send_text(welcome)
                 bridge_handler._connections[conn_id] = websocket

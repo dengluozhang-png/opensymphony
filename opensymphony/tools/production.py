@@ -11,8 +11,12 @@ import re
 import subprocess
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
+
+from ..utils.cli_path import not_found_hint, resolve_dreamina_cli
+from ..utils.http_download import download_to
 
 logger = logging.getLogger("symphony.tools")
 
@@ -215,10 +219,12 @@ class JimengImageTool:
         ratio = params.get("ratio", "1:1")
         resolution = params.get("resolution", "2k")
         session = params.get("session", "")
-        cli_path = os.environ.get("DREAMINA_CLI", r"C:\Users\Administrator\.dreamina_cli\bin\dreamina.exe")
+        cli_path = resolve_dreamina_cli()
 
-        if not os.path.exists(cli_path):
-            return {"success": False, "error": f"CLI not found: {cli_path}"}
+        if not cli_path or not os.path.isfile(cli_path):
+            where = cli_path or "dreamina"
+            return {"success": False,
+                    "error": f"CLI not found: {where} — {not_found_hint('DREAMINA_CLI')}"}
 
         res_map = {"1k": "1", "2k": "2", "4k": "3"}
         res_type = res_map.get(resolution, "2")
@@ -250,8 +256,12 @@ class JimengImageTool:
         return {"success": False, "error": f"Failed after {self.MAX_RETRIES} retries: {last_error}"}
 
     def healthcheck(self) -> dict:
-        cli_path = os.environ.get("DREAMINA_CLI", r"C:\Users\Administrator\.dreamina_cli\bin\dreamina.exe")
-        return {"healthy": os.path.exists(cli_path), "details": f"CLI: {cli_path}"}
+        cli_path = resolve_dreamina_cli()
+        if not cli_path or not os.path.isfile(cli_path):
+            where = cli_path or "dreamina"
+            return {"healthy": False,
+                    "details": f"CLI not found: {where} — {not_found_hint('DREAMINA_CLI')}"}
+        return {"healthy": True, "details": f"CLI: {cli_path}"}
 
     @staticmethod
     def _parse_url(output: str) -> str | None:
@@ -278,9 +288,12 @@ class JimengImageTool:
             download_dir = Path(os.getenv("SYMPHONY_TASKS", "tasks")) / "images"
             download_dir.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r'[^\w]', '_', prompt[:30])[:30]
-            filename = f"img_{safe_name}_{attempt}.jpg"
+            # A per-call suffix keeps concurrent downloads with the same
+            # prompt from overwriting each other's result.
+            unique = uuid.uuid4().hex[:8]
+            filename = f"img_{safe_name}_{attempt}_{unique}.jpg"
             out_path = download_dir / filename
-            urllib.request.urlretrieve(url, str(out_path))
+            download_to(url, out_path)
             return str(out_path)
         except Exception:
             return None
@@ -707,5 +720,9 @@ class CharacterCardTool:
         return tool.execute(params)
 
     def healthcheck(self) -> dict:
-        cli_path = os.environ.get("DREAMINA_CLI", r"C:\Users\Administrator\.dreamina_cli\bin\dreamina.exe")
-        return {"healthy": os.path.exists(cli_path), "details": f"CLI: {cli_path}"}
+        cli_path = resolve_dreamina_cli()
+        if not cli_path or not os.path.isfile(cli_path):
+            where = cli_path or "dreamina"
+            return {"healthy": False,
+                    "details": f"CLI not found: {where} — {not_found_hint('DREAMINA_CLI')}"}
+        return {"healthy": True, "details": f"CLI: {cli_path}"}

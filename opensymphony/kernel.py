@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import __version__ as _pkg_version
 from .agents.agent import Agent, AgentStatus
 from .agents.soul import Soul, load_souls_dir
 from .echo import EchoEngine
@@ -213,7 +214,7 @@ class SymphonyKernel:
     def health(self) -> dict[str, Any]:
         return {
             "status": "running" if self._running else "stopped",
-            "version": "0.1.0",
+            "version": _pkg_version,
             "souls_loaded": len(self._souls),
             "agents_active": sum(1 for a in self._agents.values() if a.status in (AgentStatus.ACTIVE, AgentStatus.IDLE)),
             "agents_total": len(self._agents),

@@ -6,7 +6,7 @@ An open-source AI agent framework with **soul**, **governance**, and **self-evol
 
 [![PyPI](https://img.shields.io/pypi/v/opensymphony)](https://pypi.org/project/opensymphony/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-377%20passing-green)](tests/)
+[![Tests](https://img.shields.io/badge/tests-463%20passing-green)](tests/)
 
 ## Why OpenSymphony?
 
@@ -105,8 +105,9 @@ app = create_app(kernel)      # hand `app` to uvicorn
 | `GET`  | `/telemetry/summary` | today's LLM/tool/error counters |
 | `GET`  | `/skills` | skills registry |
 
-For the full endpoint list, see `opensymphony/gateway/http.py` — every handler
-is decorated with `@app.get` / `@app.post` / `@app.delete`.
+For the full endpoint list, see `opensymphony/gateway/http.py` — every HTTP
+handler is decorated with `@app.get` / `@app.post` / `@app.delete`, plus one
+WebSocket route (`/bridge`) via `@app.websocket_route`.
 
 ### Provider configuration
 
@@ -133,6 +134,20 @@ export R1_LLM_URL=http://your-mac-mini:8080
 
 Only providers with a key (or an explicit URL) are registered, so the router
 does not log connection-refused noise for providers you have not configured.
+
+### Gateway authentication (optional)
+
+By default the gateway listens without authentication. To require an API key
+on every request, set `SYMPHONY_API_KEY` before starting the kernel — clients
+must then send `Authorization: Bearer <key>`. Recommended whenever the gateway
+binds to an interface other than localhost.
+
+> **Windows note:** external CLIs (e.g. the Jimeng CLI) are resolved from
+> `DREAMINA_CLI`, `PATH`, and `~/.dreamina_cli/bin`. Batch files (`.bat` /
+> `.cmd`) are deliberately refused — `cmd.exe` argument quoting makes them
+> unsafe to call with LLM-authored arguments. If your CLI is installed only as
+> a `.cmd` shim (npm/scoop style), point `DREAMINA_CLI` at the real
+> executable it wraps.
 
 ### Example: Define a Soul
 
@@ -226,7 +241,8 @@ opensymphony/
 ├── session.py         # Session management
 ├── skill_registry.py  # Dynamic skill loading
 ├── telemetry.py       # Observability
-└── tools/             # Production tools + workshop
+├── tools/             # Production tools + workshop
+└── utils/             # Shared helpers (CLI lookup, hardened download, path safety)
 ```
 
 ## License

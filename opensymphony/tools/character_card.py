@@ -14,8 +14,11 @@ import os
 import re
 import subprocess
 import time
-import urllib.request
 from pathlib import Path
+
+from ..utils.cli_path import not_found_hint, resolve_dreamina_cli
+from ..utils.http_download import download_to
+from ..utils.pathsafe import safe_path_component
 
 
 def _parse_url(output: str) -> str | None:
@@ -99,18 +102,19 @@ class CharacterCard:
         # Skip image_enhance realism boosters for character sheets (illustration-like)
         # Call jimeng directly with raw prompt
 
-        # Setup output dir
-        slug = re.sub(r'[^\w]', '_', name)[:40]
+        # Setup output dir — the name comes from user/LLM input, so it is
+        # reduced to a safe path component (separators, "..", Windows device
+        # names).
+        slug = safe_path_component(name, fallback="character", max_len=40)
         out_dir = self.BASE_DIR / slug
         out_dir.mkdir(parents=True, exist_ok=True)
 
         # Generate via jimeng CLI
-        cli_path = os.environ.get(
-            "DREAMINA_CLI",
-            r"C:\Users\Administrator\.dreamina_cli\bin\dreamina.exe"
-        )
-        if not os.path.exists(cli_path):
-            return {"success": False, "result": None, "error": f"CLI not found: {cli_path}"}
+        cli_path = resolve_dreamina_cli()
+        if not cli_path or not os.path.isfile(cli_path):
+            where = cli_path or "dreamina"
+            return {"success": False, "result": None,
+                    "error": f"CLI not found: {where} — {not_found_hint('DREAMINA_CLI')}"}
 
         res_map = {"1k": "1", "2k": "2", "4k": "3"}
         res_type = res_map.get(resolution, "2")
@@ -140,7 +144,7 @@ class CharacterCard:
                     # Download to character dir
                     card_path = out_dir / f"card_{attempt}.jpg"
                     try:
-                        urllib.request.urlretrieve(url, str(card_path))
+                        download_to(url, card_path)
                     except Exception:
                         card_path = None
 
@@ -189,12 +193,11 @@ class CharacterCard:
         }
 
     def healthcheck(self) -> dict:
-        cli_path = os.environ.get(
-            "DREAMINA_CLI",
-            r"C:\Users\Administrator\.dreamina_cli\bin\dreamina.exe"
-        )
-        if not os.path.exists(cli_path):
-            return {"healthy": False, "details": f"CLI not found: {cli_path}"}
+        cli_path = resolve_dreamina_cli()
+        if not cli_path or not os.path.isfile(cli_path):
+            where = cli_path or "dreamina"
+            return {"healthy": False,
+                    "details": f"CLI not found: {where} — {not_found_hint('DREAMINA_CLI')}"}
         return {"healthy": True, "details": "Ready"}
 
     def validate(self, params: dict) -> list[str]:
