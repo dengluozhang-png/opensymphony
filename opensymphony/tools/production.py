@@ -376,7 +376,13 @@ class LegalReviewTool:
         for p in self.LEGAL_PATTERNS:
             refs.extend(re.findall(p, text))
         refs = list(dict.fromkeys(refs))  # dedupe
-        disclaimer = f"\n\n---\n免责声明：本文由AI辅助生成，不构成法律意见。具体法律问题请咨询执业律师。\n法律条文引用截至{time.strftime('%Y年%m月')}。"
+        # Build the date outside strftime: a non-ASCII literal inside the
+        # format string (e.g. '%Y年%m月') is encoded with the *locale* codec,
+        # which cp1252 systems cannot represent — the failure is even
+        # version-dependent (Python 3.11 vs 3.12 on Windows).
+        lt = time.localtime()
+        disclaimer = (f"\n\n---\n免责声明：本文由AI辅助生成，不构成法律意见。具体法律问题请咨询执业律师。"
+                      f"\n法律条文引用截至{lt.tm_year}年{lt.tm_mon:02d}月。")
         return {"success": True, "result": {"text_with_disclaimer": text + disclaimer,
                 "legal_refs": refs, "ref_count": len(refs), "needs_manual_review": len(refs) > 0}}
 
