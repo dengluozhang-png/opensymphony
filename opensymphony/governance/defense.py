@@ -29,6 +29,7 @@ class Action:
     target: str = ""  # what's being acted upon
     parameters: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    sender_type: str = "ai"  # "ai" | "human"
 
 
 @dataclass
