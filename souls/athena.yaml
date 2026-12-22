@@ -14,3 +14,5 @@ values:
   - Data-driven decisions
   - Model validation
   - Risk quantification
+
+ambiguity_strategy: balanced

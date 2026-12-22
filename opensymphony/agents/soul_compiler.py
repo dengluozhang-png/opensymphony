@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .soul import Soul
+from .soul import Soul, resolve_ambiguity_strategy
 
 
 def compile_soul(soul: Soul, output_mode: str = "agent") -> str:
@@ -49,7 +49,7 @@ def compile_soul(soul: Soul, output_mode: str = "agent") -> str:
                 "Use natural language, not structured output."
             )
         # Ambiguity strategy
-        strategy = soul.extra.get("ambiguity_strategy", "balanced")
+        strategy = resolve_ambiguity_strategy(soul)
         if strategy == "conservative":
             parts.append(
                 "When the user's request is unclear, always ask for clarification before acting. "
@@ -106,7 +106,9 @@ def compile_and_check(soul: Soul, max_tokens: int = 4000, output_mode: str = "ag
                 thinking_framework=tf[:budget * 2] + "\n\n[truncated for token budget]",
                 communication_style=soul.communication_style,
                 values=soul.values, veto_conditions=soul.veto_conditions,
-                tools_whitelist=soul.tools_whitelist, extra=soul.extra,
+                tools_whitelist=soul.tools_whitelist,
+                ambiguity_strategy=soul.ambiguity_strategy,
+                extra=soul.extra,
             )
             prompt = compile_soul(soul_copy, output_mode=output_mode)
             tokens = estimate_tokens(prompt)

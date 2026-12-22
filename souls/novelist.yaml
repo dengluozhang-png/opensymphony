@@ -18,3 +18,5 @@ values:
 
 veto_conditions:
   - No preaching
+
+ambiguity_strategy: aggressive

@@ -15,3 +15,5 @@ values:
   - Evidence over intuition
   - Assumption validation
   - Dissent as a duty
+
+ambiguity_strategy: conservative
