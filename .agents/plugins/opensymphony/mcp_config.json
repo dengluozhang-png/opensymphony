@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "opensymphony": {
+      "command": "python3",
+      "args": ["-m", "opensymphony.mcp_server"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "OPENSYMPHONY_DATA_DIR": "data"
+      }
+    }
+  }
+}
