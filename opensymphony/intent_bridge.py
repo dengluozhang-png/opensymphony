@@ -14,8 +14,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,9 @@ _ENV_LOADED = False
 
 # P0-4: Input length limit
 MAX_INPUT_LENGTH = 2000
+
+# Default bounded cache size (LRU)
+DEFAULT_MAX_CACHE_SIZE = 256
 
 # P0-5: Intent whitelist
 INTENT_WHITELIST = frozenset({
@@ -50,17 +57,13 @@ def _load_env():
     if _ENV_LOADED:
         return
     _ENV_LOADED = True
-    env_paths = [
-        Path(__file__).parent.parent / ".env",
-        Path(__file__).parent.parent / ".env",
-    ]
-    for p in env_paths:
-        if p.exists():
-            for line in p.read_text().splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, _, v = line.partition("=")
-                    os.environ.setdefault(k.strip(), v.strip())
+    env_path = Path(__file__).parent.parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, _, v = line.partition("=")
+                os.environ.setdefault(k.strip(), v.strip())
 
 
 @dataclass
@@ -104,13 +107,37 @@ class IntentBridge:
         api_key: str | None = None,
         base_url: str | None = None,
         ambiguity_multipliers: dict[str, float] | None = None,
+        router: Any | None = None,
+        max_cache_size: int = DEFAULT_MAX_CACHE_SIZE,
     ):
         _load_env()
+        self.router = router
         self.api_key = api_key or os.environ.get("MIMO_API_KEY", "")
         self.base_url = base_url or os.environ.get("MIMO_BASE_URL", "https://token-plan-cn.xiaomimimo.com/v1")
-        self._cache: dict[str, IntentResult] = {}
+        self.max_cache_size = max(0, int(max_cache_size))
+        self._cache: OrderedDict[str, IntentResult] = OrderedDict()
+        self._cache_lock = threading.Lock()
         # P1-10: Configurable ambiguity multipliers
         self.ambiguity_multipliers = ambiguity_multipliers or DEFAULT_AMBIGUITY_MULTIPLIERS
+
+    def _cache_get(self, key: str) -> IntentResult | None:
+        if self.max_cache_size <= 0:
+            return None
+        with self._cache_lock:
+            if key not in self._cache:
+                return None
+            self._cache.move_to_end(key)
+            return self._cache[key]
+
+    def _cache_set(self, key: str, value: IntentResult) -> None:
+        if self.max_cache_size <= 0:
+            return
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            self._cache[key] = value
+            while len(self._cache) > self.max_cache_size:
+                self._cache.popitem(last=False)
 
     def parse(self, raw_input: str, ambiguity_strategy: str = "balanced") -> IntentResult:
         """Parse natural language into structured intent.
@@ -126,10 +153,11 @@ class IntentBridge:
             logger.warning(f"Input truncated from {len(raw_input)} to {MAX_INPUT_LENGTH} chars")
             raw_input = raw_input[:MAX_INPUT_LENGTH]
 
-        # Check cache
+        # Check bounded LRU cache
         cache_key = f"{raw_input}:{ambiguity_strategy}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
 
         try:
             result = self._call_llm(raw_input)
@@ -152,9 +180,9 @@ class IntentBridge:
         # P1-10: Configurable ambiguity multipliers
         multiplier = self.ambiguity_multipliers.get(ambiguity_strategy, 1.0)
         if multiplier != 1.0:
-            result.confidence = min(result.confidence * multiplier, 1.0)
+            result.confidence = min(max(result.confidence * multiplier, 0.0), 1.0)
 
-        self._cache[cache_key] = result
+        self._cache_set(cache_key, result)
         return result
 
     # P1-3: Async wrapper
@@ -171,14 +199,40 @@ class IntentBridge:
         else:
             return "slow"
 
-    def _call_llm(self, raw_input: str) -> IntentResult:
-        """Call Mimo API to parse intent."""
-        import urllib.request
+    def _parse_content(self, content: str, raw_input: str, latency_ms: float) -> IntentResult:
+        """Strip markdown fences, parse JSON, and validate against schema."""
+        content = content.strip()
+        if content.startswith("```"):
+            content = content.split("\n", 1)[-1]
+        if content.endswith("```"):
+            content = content.rsplit("```", 1)[0]
+        content = content.strip()
 
+        logger.info(f"Intent Bridge: '{raw_input[:50]}...' → {content[:100]} ({latency_ms:.0f}ms)")
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Expected JSON object from intent parser, got {type(parsed).__name__}")
+        return self._validate_parsed(parsed, raw_input)
+
+    def _call_llm(self, raw_input: str) -> IntentResult:
+        """Call injected LLMRouter if available, otherwise fall back to Mimo HTTP API."""
         messages = [
             {"role": "system", "content": INTENT_SYSTEM_PROMPT},
             {"role": "user", "content": raw_input},
         ]
+
+        if self.router is not None:
+            start = time.time()
+            response = self.router.complete(
+                messages,
+                task_type="intent_parsing",
+                max_tokens=2048,
+                temperature=0.1,
+            )
+            latency_ms = (time.time() - start) * 1000
+            return self._parse_content(response.content or "", raw_input, latency_ms)
+
+        import urllib.request
 
         payload = json.dumps({
             "model": "mimo-v2.5",
@@ -207,23 +261,10 @@ class IntentBridge:
         if not content:
             reasoning = msg.get("reasoning_content", "")
             if reasoning:
-                import re
                 json_match = re.search(r'\{[^{}]*"intent"[^{}]*\}', reasoning, re.DOTALL)
-                if json_match:
-                    content = json_match.group(0)
-                else:
-                    content = reasoning
-        # Strip markdown code blocks if present
-        content = content.strip()
-        if content.startswith("```"):
-            content = content.split("\n", 1)[-1]
-        if content.endswith("```"):
-            content = content.rsplit("```", 1)[0]
+                content = json_match.group(0) if json_match else reasoning
 
-        logger.info(f"Intent Bridge: '{raw_input[:50]}...' → {content[:100]} ({latency:.0f}ms)")
-
-        parsed = json.loads(content)
-        return self._validate_parsed(parsed, raw_input)
+        return self._parse_content(content, raw_input, latency)
 
     def _validate_parsed(self, parsed: dict, raw_input: str) -> IntentResult:
         """P0-5: Validate LLM JSON output against schema."""
@@ -233,9 +274,14 @@ class IntentBridge:
             logger.warning(f"Invalid intent '{intent}', falling back to 'other'")
             intent = "other"
 
-        # Validate confidence
+        # Validate confidence (reject bool, NaN, inf, out-of-range)
         confidence = parsed.get("confidence", 0.5)
-        if not isinstance(confidence, (int, float)) or not (0.0 <= float(confidence) <= 1.0):
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float))
+            or not math.isfinite(float(confidence))
+            or not (0.0 <= float(confidence) <= 1.0)
+        ):
             logger.warning(f"Invalid confidence '{confidence}', falling back to 0.5")
             confidence = 0.5
         confidence = float(confidence)
@@ -246,10 +292,15 @@ class IntentBridge:
             logger.warning(f"Invalid content type '{type(content)}', falling back to {{}}")
             content = {"text": raw_input}
 
+        # Validate clarification
+        clarification = parsed.get("clarification")
+        if not isinstance(clarification, str):
+            clarification = None
+
         return IntentResult(
             intent=intent,
             content=content,
             confidence=confidence,
             raw_input=raw_input,
-            clarification=parsed.get("clarification"),
+            clarification=clarification,
         )
