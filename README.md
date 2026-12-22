@@ -5,7 +5,7 @@
 An open-source AI agent framework with **soul**, **governance**, and **self-evolution**. Designed to run on consumer hardware.
 
 [![PyPI](https://img.shields.io/pypi/v/opensymphony)](https://pypi.org/project/opensymphony/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT + No-Claude](https://img.shields.io/badge/License-MIT%20%2B%20No--Claude-orange.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-463%20passing-green)](tests/)
 
 ## Why OpenSymphony?
@@ -247,4 +247,5 @@ opensymphony/
 
 ## License
 
-MIT
+- **Upstream code** (`lawcontinue/opensymphony`): [MIT License](LICENSE).
+- **Fork contributions** (`dengluozhang-png`): Subject to the **No-Claude Addendum** in [LICENSE](LICENSE) (prohibits Anthropic/Claude training/dataset/evaluation use, Claude model/API integration, and Claude-assisted modifications or PRs). Non-OSI source-available addendum.

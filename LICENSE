@@ -19,3 +19,40 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+========================================================================
+ADDITIONAL TERMS FOR THIS FORK (NO-CLAUDE ADDENDUM)
+Copyright (c) 2026 dengluozhang-png
+========================================================================
+
+The original upstream software (lawcontinue/opensymphony) remains licensed
+under the MIT License above. The following additional restrictions apply
+ONLY to modifications, additions, and original contributions authored in
+this fork by dengluozhang-png (the "Fork Contributions"), and do not
+alter or revoke the upstream MIT License grant for unchanged upstream
+code:
+
+1. No AI Training / Dataset / Evaluation Use by Anthropic or Claude:
+   You may not copy, scrape, index, ingest, fine-tune, train, distill,
+   benchmark, or otherwise use the Fork Contributions as training data,
+   evaluation data, or context datasets for any Anthropic or Claude model,
+   product, or service.
+
+2. No Integration or Invocation of Anthropic Claude Models / APIs:
+   You may not use the Fork Contributions to call, integrate with, wrap,
+   route requests to, or operate with Anthropic's Claude models or
+   Anthropic-hosted Claude APIs.
+
+3. No Claude-Assisted Modification or Contributions:
+   You may not use Anthropic's Claude models, agents, or tools (including
+   Claude Code or any Claude-powered assistant) to modify, refactor,
+   review, generate patches for, or submit pull requests containing the
+   Fork Contributions.
+
+Any use of the Fork Contributions in violation of the restrictions above
+terminates the license grant for the Fork Contributions automatically.
+
+Notice: Because of these additional terms, the Fork Contributions are
+source-available and are NOT licensed under an OSI-approved open-source
+license. This file is provided for informational licensing intent and is
+not formal legal advice.
