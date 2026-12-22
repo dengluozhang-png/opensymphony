@@ -229,13 +229,28 @@ class SymphonyKernel:
         }
 
     def execute_tool(self, name: str, params: dict) -> dict:
-        """Execute a production tool by name."""
+        """Execute a production tool by name, or fall back to an active workshop tool.
+
+        Production tools always take precedence so workshop tools cannot shadow
+        or overwrite core tools.
+        """
+        if name in PRODUCTION_TOOLS or not self._workshop:
+            return call_tool(name, params)
+        active = self._workshop.get_active_tool(name)
+        if active is not None:
+            return self._workshop.run_active_tool(active.id, params)
         return call_tool(name, params)
 
     def list_tools(self) -> list[dict]:
         """List all registered production tools with health status."""
         from .tools.production import list_tools as _list_tools
         return _list_tools()
+
+    def list_workshop_tools(self, status: str | None = None) -> list[dict]:
+        """List workshop tools managed by this kernel."""
+        if not self._workshop:
+            return []
+        return self._workshop.list_tools(status=status)
 
 
 def main():
