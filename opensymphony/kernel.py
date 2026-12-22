@@ -175,6 +175,10 @@ class SymphonyKernel:
         if self._l2 and self._l3:
             agent._session.attach_storage(self._l2, self._l3)
 
+        # Attach onion governance & resource sandbox
+        agent._governance = self._governance
+        agent._sandbox = self._sandbox
+
         # Add to pool
         self._pool.add(agent)
         self._agents[agent.id] = agent

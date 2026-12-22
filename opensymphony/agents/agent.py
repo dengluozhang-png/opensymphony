@@ -58,6 +58,8 @@ class Agent:
     _router: LLMRouter | None = field(default=None, repr=False)
     _session: Session | None = field(default=None, repr=False)
     _event_bus: EventBus | None = field(default=None, repr=False)
+    _governance: Any = field(default=None, repr=False)
+    _sandbox: Any = field(default=None, repr=False)
     _system_prompt: str = field(default="", repr=False)
     _created_at: float = field(default_factory=time.time)
     _token_usage: int = 0
@@ -96,6 +98,25 @@ class Agent:
             raise RuntimeError(f"Agent {self.id} not initialized")
         if not self._session:
             raise RuntimeError(f"Agent {self.id} has no session")
+
+        if self._sandbox:
+            allowed, reason = self._sandbox.check(self.id, tokens=0)
+            if not allowed:
+                self.status = AgentStatus.SUSPENDED
+                raise RuntimeError(f"Agent {self.id} suspended by sandbox: {reason}")
+
+        gov_action = None
+        if self._governance:
+            from ..governance.defense import Action, ActionDecision
+            gov_action = Action(
+                agent_id=self.id,
+                action_type="chat",
+                target=self.soul.id if self.soul else "default",
+                metadata={"message_preview": user_message[:100]},
+            )
+            gov_result = self._governance.before_action(gov_action)
+            if gov_result.decision in (ActionDecision.DENY, ActionDecision.ESCALATE):
+                raise PermissionError(f"Chat {gov_result.decision.value} by governance: {gov_result.reason}")
 
         self.status = AgentStatus.ACTIVE
 
@@ -160,8 +181,15 @@ class Agent:
         # Save experience
         self._session.save_experience("conversation", f"Q: {user_message[:100]} | A: {response.content[:100]}")
 
-        self._token_usage += response.usage.get("total_tokens", 0)
-        self.status = AgentStatus.IDLE
+        total_tokens = response.usage.get("total_tokens", 0)
+        self._token_usage += total_tokens
+        if gov_action is not None and self._governance:
+            self._governance.after_action(gov_action, response.content[:200], success=True)
+        if self._sandbox and total_tokens > 0:
+            allowed, _reason = self._sandbox.check(self.id, tokens=total_tokens)
+            self.status = AgentStatus.IDLE if allowed else AgentStatus.SUSPENDED
+        else:
+            self.status = AgentStatus.IDLE
         return response
 
     @staticmethod
@@ -288,10 +316,30 @@ class Agent:
         Returns:
             {"answer": str, "tool_calls": int, "iterations": int, "steps": list}
         """
+        if self.status not in (AgentStatus.INIT, AgentStatus.ACTIVE, AgentStatus.IDLE):
+            raise RuntimeError(f"Agent {self.id} is {self.status}, cannot chat")
         if not self._router:
             raise RuntimeError(f"Agent {self.id} not initialized")
         if not self._session:
             raise RuntimeError(f"Agent {self.id} has no session")
+
+        if self._sandbox:
+            allowed, reason = self._sandbox.check(self.id, tokens=0)
+            if not allowed:
+                self.status = AgentStatus.SUSPENDED
+                raise RuntimeError(f"Agent {self.id} suspended by sandbox: {reason}")
+
+        if self._governance:
+            from ..governance.defense import Action, ActionDecision
+            chat_action = Action(
+                agent_id=self.id,
+                action_type="chat",
+                target=self.soul.id if self.soul else "default",
+                metadata={"message_preview": user_message[:100], "mode": "fc"},
+            )
+            chat_gov = self._governance.before_action(chat_action)
+            if chat_gov.decision in (ActionDecision.DENY, ActionDecision.ESCALATE):
+                raise PermissionError(f"Chat {chat_gov.decision.value} by governance: {chat_gov.reason}")
 
         # Build tool definitions from production tools
         from ..tools.production import PRODUCTION_TOOLS, TOOL_SCHEMAS
@@ -314,11 +362,20 @@ class Agent:
         tool_call_count = 0
         last_tool_name = ""
         same_tool_streak = 0
+        iterations_run = 0
 
         for i in range(max_iterations):
+            iterations_run = i + 1
             response = self._router.complete(
                 messages, task_type="chat", tools=tool_defs if tool_defs else None, **kwargs)
-            self._token_usage += response.usage.get("total_tokens", 0)
+            iter_tokens = response.usage.get("total_tokens", 0)
+            self._token_usage += iter_tokens
+            if self._sandbox and iter_tokens > 0:
+                allowed, reason = self._sandbox.check(self.id, tokens=iter_tokens)
+                if not allowed:
+                    self.status = AgentStatus.SUSPENDED
+                    steps.append({"iteration": i + 1, "type": "error", "error": f"Sandbox suspended agent: {reason}"})
+                    break
 
             # No tool_calls → final text answer
             if not response.tool_calls:
@@ -327,7 +384,7 @@ class Agent:
                 self._session.add_message("user", user_message)
                 self._session.add_message("assistant", answer)
                 return {"answer": answer, "tool_calls": tool_call_count,
-                        "iterations": i + 1, "steps": steps}
+                        "iterations": iterations_run, "steps": steps}
 
             # Process tool calls
             assistant_msg = {"role": "assistant", "content": response.content or ""}
@@ -338,6 +395,7 @@ class Agent:
                 assistant_msg["reasoning_content"] = ""
             messages.append(assistant_msg)
 
+            sandbox_stopped = False
             for tc in response.tool_calls:
                 fn = tc.get("function", {})
                 tool_name = fn.get("name", "")
@@ -361,17 +419,58 @@ class Agent:
                 except Exception:
                     tool_args = {}
 
-                # Execute tool
-                tool = available_tools.get(tool_name)
-                if tool:
-                    try:
-                        result = tool.execute(tool_args)
-                        observation = json.dumps(result, ensure_ascii=False, default=str)[:3000]
-                    except Exception as e:
-                        observation = json.dumps({"success": False, "error": str(e)})
-                else:
-                    observation = json.dumps(
-                        {"success": False, "error": f"Tool '{tool_name}' not found. Available: {list(available_tools.keys())}"})
+                # Sandbox tool-call quota check
+                if self._sandbox:
+                    allowed, reason = self._sandbox.check(self.id, tool_call=True)
+                    if not allowed:
+                        self.status = AgentStatus.SUSPENDED
+                        observation = json.dumps({"success": False, "error": f"Sandbox limit exceeded: {reason}"})
+                        steps.append({"iteration": i + 1, "type": "error", "error": reason})
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": observation,
+                        })
+                        sandbox_stopped = True
+                        break
+
+                # Governance check for tool call
+                gov_action = None
+                gov_blocked = False
+                if self._governance:
+                    from ..governance.defense import Action, ActionDecision
+                    gov_action = Action(
+                        agent_id=self.id,
+                        action_type="tool_call",
+                        target=tool_name,
+                        parameters=tool_args if isinstance(tool_args, dict) else {},
+                    )
+                    gov_result = self._governance.before_action(gov_action)
+                    if gov_result.decision in (ActionDecision.DENY, ActionDecision.ESCALATE):
+                        gov_blocked = True
+                        observation = json.dumps({
+                            "success": False,
+                            "decision": gov_result.decision.value,
+                            "error": f"Tool '{tool_name}' {gov_result.decision.value} by governance: {gov_result.reason}",
+                        })
+                        self._governance.after_action(gov_action, observation[:200], success=False)
+
+                # Execute tool if allowed
+                if not gov_blocked:
+                    tool = available_tools.get(tool_name)
+                    tool_ok = False
+                    if tool:
+                        try:
+                            result = tool.execute(tool_args)
+                            observation = json.dumps(result, ensure_ascii=False, default=str)[:3000]
+                            tool_ok = True
+                        except Exception as e:
+                            observation = json.dumps({"success": False, "error": str(e)})
+                    else:
+                        observation = json.dumps(
+                            {"success": False, "error": f"Tool '{tool_name}' not found. Available: {list(available_tools.keys())}"})
+                    if gov_action is not None and self._governance:
+                        self._governance.after_action(gov_action, observation[:200], success=tool_ok)
 
                 tool_call_count += 1
                 steps.append({"iteration": i + 1, "type": "tool_call",
@@ -385,17 +484,25 @@ class Agent:
                     "content": observation,
                 })
 
-            if same_tool_streak >= 3:
+            if same_tool_streak >= 3 or sandbox_stopped:
                 break
 
         # Max iterations — force text-only final answer
+        if self.status == AgentStatus.SUSPENDED:
+            return {"answer": "", "tool_calls": tool_call_count,
+                    "iterations": iterations_run, "steps": steps, "suspended": True}
         final = self._router.complete(messages, task_type="chat", **kwargs)
-        self._token_usage += final.usage.get("total_tokens", 0)
+        final_tokens = final.usage.get("total_tokens", 0)
+        self._token_usage += final_tokens
+        if self._sandbox and final_tokens > 0:
+            allowed, _reason = self._sandbox.check(self.id, tokens=final_tokens)
+            if not allowed:
+                self.status = AgentStatus.SUSPENDED
         answer = final.content
         self._session.add_message("user", user_message)
         self._session.add_message("assistant", answer)
         return {"answer": answer, "tool_calls": tool_call_count,
-                "iterations": max_iterations, "steps": steps, "truncated": True}
+                "iterations": iterations_run, "steps": steps, "truncated": True}
 
     @staticmethod
     def _tool_to_schema(name: str, tool: Any) -> dict:

@@ -46,6 +46,8 @@ class AgentSandbox:
             if usage.tokens_used + tokens > self.limits.max_tokens_per_hour:
                 return False, f"Token limit exceeded: {usage.tokens_used + tokens}/{self.limits.max_tokens_per_hour}/h"
             usage.tokens_used += tokens
+        elif not tool_call and usage.tokens_used >= self.limits.max_tokens_per_hour:
+            return False, f"Token limit exceeded: {usage.tokens_used}/{self.limits.max_tokens_per_hour}/h"
 
         if tool_call:
             if usage.tool_calls >= self.limits.max_tool_calls_per_hour:

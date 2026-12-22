@@ -158,6 +158,32 @@ class HumanAdapter:
             sender_type="human",
         )
 
+        # 4.5 Governance interception (when real GovernanceMiddleware is attached)
+        from ..governance.defense import Action, ActionDecision
+        from ..governance.middleware import GovernanceMiddleware
+
+        gov = getattr(self.kernel, "_governance", None)
+        gov_action = None
+        if isinstance(gov, GovernanceMiddleware):
+            gov_action = Action(
+                agent_id=agent.id,
+                action_type="chat",
+                target=agent.soul.id if getattr(agent, "soul", None) else agent.id,
+                metadata={"user_id": user_id, "intent": intent},
+                sender_type="human",
+            )
+            gov_result = gov.before_action(gov_action)
+            if gov_result.decision in (ActionDecision.DENY, ActionDecision.ESCALATE):
+                status = "denied" if gov_result.decision == ActionDecision.DENY else "escalated"
+                self._log_audit(user_id, message, intent, confidence, status)
+                return {
+                    "response": gov_result.reason or f"Action {status} by governance.",
+                    "confidence": confidence,
+                    "intent": intent,
+                    "agent_id": agent.id,
+                    "status": status,
+                }
+
         # 5. Send to agent
         # P0-2: Temporarily set human-mode system prompt for this call only.
         # Safe in asyncio's cooperative multitasking: the handler runs
@@ -174,13 +200,18 @@ class HumanAdapter:
         finally:
             agent._system_prompt = original_prompt
 
+        handler_ok = True
         try:
             response_text = None
             if results:
                 response_text = results[0] if isinstance(results[0], str) else str(results[0])
         except Exception as e:
+            handler_ok = False
             logger.error(f"Response processing failed: {e}")
             response_text = "An error occurred processing your request."  # P0-6
+
+        if gov_action is not None and isinstance(gov, GovernanceMiddleware):
+            gov.after_action(gov_action, (response_text or "")[:200], success=handler_ok)
 
         # 6. Audit log
         self._log_audit(user_id, message, intent, confidence, "completed")
