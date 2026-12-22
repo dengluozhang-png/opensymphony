@@ -200,7 +200,8 @@ class SymphonyKernel:
             if not self._intent_bridge:
                 try:
                     from .intent_bridge import IntentBridge
-                    self._intent_bridge = IntentBridge()
+                    router = self.router if self.router and self.router._providers else None
+                    self._intent_bridge = IntentBridge(router=router)
                 except Exception:
                     pass
             self._human_adapter = HumanAdapter(self, self._intent_bridge)
