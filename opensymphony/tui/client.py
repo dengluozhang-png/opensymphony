@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
+from .state import sanitize_terminal_text
+
 TERMINAL_EVENTS = frozenset({"run.completed", "run.failed", "run.cancelled"})
+MAX_SSE_LINE_BYTES = 1024 * 1024
 
 
 class APIClientError(Exception):
@@ -19,6 +24,17 @@ class APIClientError(Exception):
         super().__init__(f"HTTP {status_code}: {message}")
         self.status_code = status_code
         self.message = message
+
+
+def _is_loopback_base_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class SymphonyAPIClient:
@@ -32,6 +48,12 @@ class SymphonyAPIClient:
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_s: float = 30.0,
     ) -> None:
+        parsed = urlparse(base_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported server scheme: {scheme!r}")
+        if scheme == "http" and not _is_loopback_base_url(base_url):
+            raise ValueError("Non-loopback SymphonyAPIClient base_url must use https://")
         self.base_url = base_url.rstrip("/")
         self._token = token
         self._client = httpx.AsyncClient(
@@ -41,24 +63,40 @@ class SymphonyAPIClient:
                 "Content-Type": "application/json",
             },
             trust_env=False,
+            follow_redirects=False,
             timeout=timeout_s,
             transport=transport,
         )
+
+    def _scrub_error(self, text: str) -> str:
+        out = sanitize_terminal_text(text)
+        if self._token and self._token in out:
+            out = out.replace(self._token, "[REDACTED]")
+        return out[:400]
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        resp = await self._client.request(method, path, **kwargs)
+        try:
+            resp = await self._client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise APIClientError(0, self._scrub_error(str(exc))) from exc
         if resp.status_code >= 400:
             try:
                 detail = resp.json().get("detail", resp.text)
             except (ValueError, AttributeError):
                 detail = resp.text
-            raise APIClientError(resp.status_code, str(detail))
+            raise APIClientError(resp.status_code, self._scrub_error(str(detail)))
         if not resp.content:
             return {}
-        return dict(resp.json())
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise APIClientError(resp.status_code, f"Invalid JSON response: {exc}") from exc
+        if not isinstance(data, dict):
+            raise APIClientError(resp.status_code, "Expected JSON object response")
+        return data
 
     async def get_status(self) -> dict[str, Any]:
         return await self._request("GET", "/v1/status")
@@ -194,35 +232,42 @@ class SymphonyAPIClient:
             if cursor > 0:
                 headers["Last-Event-ID"] = str(cursor)
             saw_terminal = False
-            async with self._client.stream(
-                "GET", f"/v1/runs/{run_id}/events", headers=headers, timeout=None
-            ) as stream:
-                if stream.status_code >= 400:
-                    raw = (await stream.aread()).decode("utf-8", errors="replace")
-                    raise APIClientError(stream.status_code, raw[:300])
-                async for line in stream.aiter_lines():
-                    if line.startswith("id:"):
-                        # Do not advance cursor before parsing this frame's data: line.
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        ev = json.loads(line[5:].strip())
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    seq = ev.get("seq")
-                    if isinstance(seq, int):
-                        if seq <= cursor:
+            try:
+                async with self._client.stream(
+                    "GET", f"/v1/runs/{run_id}/events", headers=headers, timeout=None
+                ) as stream:
+                    if stream.status_code >= 400:
+                        raw = (await stream.aread()).decode("utf-8", errors="replace")
+                        raise APIClientError(stream.status_code, self._scrub_error(raw))
+                    async for line in stream.aiter_lines():
+                        if len(line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
+                            raise APIClientError(0, "SSE frame exceeded 1 MiB limit")
+                        if line.startswith("id:"):
                             continue
-                        cursor = seq
-                    yield ev
-                    if ev.get("type") in TERMINAL_EVENTS:
-                        saw_terminal = True
-                        return
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            ev = json.loads(line[5:].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        seq = ev.get("seq")
+                        if isinstance(seq, int):
+                            if seq <= cursor:
+                                continue
+                            cursor = seq
+                        yield ev
+                        if ev.get("type") in TERMINAL_EVENTS:
+                            saw_terminal = True
+                            return
+            except httpx.HTTPError as exc:
+                if attempt >= max_reconnects:
+                    raise APIClientError(0, self._scrub_error(str(exc))) from exc
             if not saw_terminal and attempt < max_reconnects:
                 await asyncio.sleep(0.05)
 
+        raise APIClientError(0, "SSE stream disconnected before terminal event")
 
-__all__ = ["TERMINAL_EVENTS", "APIClientError", "SymphonyAPIClient"]
+
+__all__ = ["MAX_SSE_LINE_BYTES", "TERMINAL_EVENTS", "APIClientError", "SymphonyAPIClient"]

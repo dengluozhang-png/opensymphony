@@ -419,6 +419,8 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     try:
         asyncio.run(_launch())
         return EXIT_OK
+    except KeyboardInterrupt:
+        return EXIT_DENIED
     finally:
         if ephemeral is not None:
             ephemeral.stop()

@@ -3,28 +3,48 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-# Strip ANSI CSI / OSC / single-char ESC sequences so untrusted output cannot spoof or hijack TUI.
-_ANSI_ESC_RE = re.compile(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+MAX_TIMELINE_EVENTS = 1000
+MAX_TOOL_EVENTS = 200
+MAX_TRACK_CHARS = 256 * 1024
+
+# 7-bit & 8-bit string sequences (OSC/DCS/SOS/PM/APC), terminated by BEL/ST or unclosed to EOS.
+_STRING_SEQ_RE = re.compile(
+    r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)"
 )
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# 7-bit & 8-bit CSI sequences.
+_CSI_SEQ_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+# Remaining 2-character ESC sequences.
+_ESC_2CHAR_RE = re.compile(r"\x1b[@-Z\\-_]")
+# C0 (incl. \r, excl. \n and \t), DEL, and C1 control bytes.
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# BiDi overrides/isolates & zero-width spoofing characters (Trojan Source defense).
+_BIDI_ZW_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+# Backslash runs immediately preceding '[' (prevents `\[bold]` -> `\\[bold]` Rich bypass).
+_BS_BRACKET_RE = re.compile(r"(\\*)(\[)")
+
+_TERMINAL_APPROVAL_STATUSES = frozenset(
+    {"allowed_once", "allowed_run_scope", "denied", "expired", "cancelled"}
+)
 
 
 def sanitize_terminal_text(text: Any) -> str:
-    """Strip ANSI escape sequences and non-printable control characters (keep \\n and \\t)."""
+    """Strip 7/8-bit ANSI/C1/DCS/OSC/APC/PM/SOS escapes, CR, BiDi, and zero-width chars."""
     s = str(text)
-    s = _ANSI_ESC_RE.sub("", s)
-    return _CTRL_CHAR_RE.sub("", s)
+    s = _STRING_SEQ_RE.sub("", s)
+    s = _CSI_SEQ_RE.sub("", s)
+    s = _ESC_2CHAR_RE.sub("", s)
+    s = _CTRL_CHAR_RE.sub("", s)
+    return _BIDI_ZW_RE.sub("", s)
 
 
 def escape_rich_text(text: Any) -> str:
-    """Sanitize terminal escapes AND escape Rich markup brackets to prevent UI spoofing."""
+    """Sanitize terminal escapes AND safely escape Rich markup brackets (no backslash bypass)."""
     cleaned = sanitize_terminal_text(text)
-    # Escape '[' matching Rich's markup syntax even when Rich is optional.
-    return cleaned.replace("[", r"\[")
+    return _BS_BRACKET_RE.sub(lambda m: m.group(1) + m.group(1) + r"\[", cleaned)
 
 
 @dataclass
@@ -38,7 +58,17 @@ class WorkerTrack:
     tainted: bool = False
     prefix_hash: str = ""
     chunks: list[str] = field(default_factory=list)
-    tool_events: list[str] = field(default_factory=list)
+    _total_chars: int = 0
+    tool_events: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_TOOL_EVENTS))
+
+    def append_text(self, text: str) -> None:
+        if not text:
+            return
+        self.chunks.append(text)
+        self._total_chars += len(text)
+        while self._total_chars > MAX_TRACK_CHARS and self.chunks:
+            dropped = self.chunks.pop(0)
+            self._total_chars -= len(dropped)
 
     @property
     def text(self) -> str:
@@ -60,16 +90,18 @@ class TUIState:
     taint_ids: list[str] = field(default_factory=list)
     last_event_id: int = 0
     tracks: dict[str, WorkerTrack] = field(default_factory=dict)
-    timeline: list[tuple[str, str]] = field(default_factory=list)  # (tag, sanitized_line)
+    timeline: deque[tuple[str, str]] = field(
+        default_factory=lambda: deque(maxlen=MAX_TIMELINE_EVENTS)
+    )
     pending_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
     telemetry: dict[str, Any] = field(default_factory=dict)
     provider_status: dict[str, dict[str, Any]] = field(default_factory=dict)
     honest_boundaries: list[str] = field(default_factory=list)
     status_line: str = "Ready"
 
-    def reset_for_run(self, run_id: str, mode: str) -> None:
+    def reset_for_run(self, run_id: str = "", mode: str = "plan") -> None:
         self.active_run_id = run_id
-        self.active_run_status = "running"
+        self.active_run_status = "running" if run_id else "idle"
         self.active_run_mode = mode
         self.last_event_id = 0
         self.tracks.clear()
@@ -88,22 +120,23 @@ class TUIState:
                 return False
             self.last_event_id = seq
 
-        etype = str(ev.get("type", ""))
-        wid = str(ev.get("worker_id", "") or "system")
+        etype = sanitize_terminal_text(ev.get("type", ""))
+        wid = sanitize_terminal_text(ev.get("worker_id", "") or "system")
         payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
 
         if etype == "run.started":
             self.active_run_status = "running"
-            self.active_run_mode = str(payload.get("mode", self.active_run_mode))
+            self.active_run_mode = sanitize_terminal_text(payload.get("mode", self.active_run_mode))
             if payload.get("tainted"):
                 self.run_tainted = True
+            entry_role = sanitize_terminal_text(payload.get("entry_role", ""))
             self.timeline.append(
-                ("run", f"Run started (mode={self.active_run_mode}, role={payload.get('entry_role', '')})")
+                ("run", f"Run started (mode={self.active_run_mode}, role={entry_role})")
             )
             return True
 
         if etype == "run.mode_downgraded":
-            self.active_run_mode = str(payload.get("mode", "plan"))
+            self.active_run_mode = sanitize_terminal_text(payload.get("mode", "plan"))
             self.timeline.append(("warn", f"Mode downgraded -> {self.active_run_mode}"))
             return True
 
@@ -127,18 +160,21 @@ class TUIState:
             return True
 
         if etype == "worker.started":
-            self.tracks[wid] = WorkerTrack(
+            track = WorkerTrack(
                 worker_id=wid,
-                role=str(payload.get("role", "worker")),
-                trust_zone=str(payload.get("trust_zone", "privileged")),
-                provider=str(payload.get("provider", "")),
-                model=str(payload.get("model", "")),
+                role=sanitize_terminal_text(payload.get("role", "worker")),
+                trust_zone=sanitize_terminal_text(payload.get("trust_zone", "privileged")),
+                provider=sanitize_terminal_text(payload.get("provider", "")),
+                model=sanitize_terminal_text(payload.get("model", "")),
                 status="running",
-                prefix_hash=str(payload.get("prefix_hash", "")),
+                prefix_hash=sanitize_terminal_text(payload.get("prefix_hash", "")),
             )
-            t = self.tracks[wid]
+            self.tracks[wid] = track
             self.timeline.append(
-                ("worker", f"[{t.role}:{wid}] started ({t.provider}/{t.model} prefix={t.prefix_hash[:8]})")
+                (
+                    "worker",
+                    f"[{track.role}:{wid}] started ({track.provider}/{track.model} prefix={track.prefix_hash[:8]})",
+                )
             )
             return True
 
@@ -146,7 +182,7 @@ class TUIState:
             track = self.tracks.setdefault(wid, WorkerTrack(worker_id=wid))
             text = sanitize_terminal_text(payload.get("text", ""))
             if text:
-                track.chunks.append(text)
+                track.append_text(text)
                 self.timeline.append(("delta", f"[{track.role}:{wid}] {text}"))
             return True
 
@@ -159,7 +195,7 @@ class TUIState:
                 self.run_tainted = True
                 self._merge_taints(tids)
             if not track.chunks and payload.get("text"):
-                track.chunks.append(sanitize_terminal_text(payload["text"]))
+                track.append_text(sanitize_terminal_text(payload["text"]))
             self.timeline.append(("worker", f"[{track.role}:{wid}] completed"))
             return True
 
@@ -192,11 +228,11 @@ class TUIState:
         if etype in ("taint.created", "taint.propagated"):
             self.run_tainted = True
             if payload.get("taint_id"):
-                self._merge_taints([str(payload["taint_id"])])
+                self._merge_taints([sanitize_terminal_text(payload["taint_id"])])
             if payload.get("taint_ids"):
-                self._merge_taints([str(x) for x in payload["taint_ids"]])
+                self._merge_taints([sanitize_terminal_text(x) for x in payload["taint_ids"]])
             if payload.get("run_taint_ids"):
-                self._merge_taints([str(x) for x in payload["run_taint_ids"]])
+                self._merge_taints([sanitize_terminal_text(x) for x in payload["run_taint_ids"]])
             self.timeline.append(("taint", f"Taint updated ({len(self.taint_ids)} refs)"))
             return True
 
@@ -208,7 +244,7 @@ class TUIState:
             return True
 
         if etype == "approval.required":
-            aid = str(payload.get("approval_id", ""))
+            aid = sanitize_terminal_text(payload.get("approval_id", ""))
             if aid:
                 self.pending_approvals[aid] = dict(payload)
             if wid in self.tracks:
@@ -226,9 +262,9 @@ class TUIState:
             return True
 
         if etype == "approval.resolved":
-            aid = str(payload.get("approval_id", ""))
+            aid = sanitize_terminal_text(payload.get("approval_id", ""))
             st = sanitize_terminal_text(payload.get("status", ""))
-            if st in ("allowed_once", "allowed_run_scope", "denied", "expired", "cancelled"):
+            if st in _TERMINAL_APPROVAL_STATUSES:
                 self.pending_approvals.pop(aid, None)
                 if wid in self.tracks and self.tracks[wid].status == "waiting_approval":
                     self.tracks[wid].status = "running"
@@ -238,13 +274,19 @@ class TUIState:
             return True
 
         if etype == "judge.verdict":
-            aid = str(payload.get("approval_id", ""))
+            aid = sanitize_terminal_text(payload.get("approval_id", ""))
             verdict = sanitize_terminal_text(payload.get("verdict", ""))
-            if aid in self.pending_approvals:
+            next_st = sanitize_terminal_text(payload.get("next_status", "shield_reviewed"))
+            judge_role = sanitize_terminal_text(payload.get("judge_role", "shield"))
+            if next_st in _TERMINAL_APPROVAL_STATUSES:
+                self.pending_approvals.pop(aid, None)
+                if wid in self.tracks and self.tracks[wid].status == "waiting_approval":
+                    self.tracks[wid].status = "running"
+            elif aid in self.pending_approvals:
                 self.pending_approvals[aid]["shield_verdict"] = verdict
                 self.pending_approvals[aid]["shield_findings"] = payload.get("findings") or []
-                self.pending_approvals[aid]["status"] = str(payload.get("next_status", "shield_reviewed"))
-            self.timeline.append(("judge", f"Judge ({payload.get('judge_role', 'shield')}) -> {verdict}"))
+                self.pending_approvals[aid]["status"] = next_st
+            self.timeline.append(("judge", f"Judge ({judge_role}) -> {verdict} ({next_st})"))
             return True
 
         return True
@@ -252,7 +294,7 @@ class TUIState:
     def _merge_taints(self, tids: list[Any]) -> None:
         existing = set(self.taint_ids)
         for tid in tids:
-            s = str(tid)
+            s = sanitize_terminal_text(tid)
             if s and s not in existing:
                 existing.add(s)
                 self.taint_ids.append(s)
@@ -271,6 +313,9 @@ class TUIState:
 
 
 __all__ = [
+    "MAX_TIMELINE_EVENTS",
+    "MAX_TOOL_EVENTS",
+    "MAX_TRACK_CHARS",
     "TUIState",
     "WorkerTrack",
     "escape_rich_text",

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 from asgi_lifespan import LifespanManager
-from textual.widgets import Input, Label, RichLog, TabbedContent
+from rich.markup import render as rich_render
+from textual.widgets import Button, Input, Label, RichLog, Static, TabbedContent, TabPane
 
 from opensymphony.config import (
     GovernanceConfig,
@@ -30,6 +35,8 @@ from opensymphony.tui import (
     sanitize_terminal_text,
 )
 from opensymphony.tui.app import ApprovalScreen, HandoffCleanScreen, SymphonyTUI
+from opensymphony.tui.client import MAX_SSE_LINE_BYTES, APIClientError
+from opensymphony.tui.state import MAX_TIMELINE_EVENTS, MAX_TOOL_EVENTS, MAX_TRACK_CHARS
 
 
 def _make_cfg(tmp_path: Path, *, trusted_roots: list[Path] | None = None) -> SymphonyConfig:
@@ -189,7 +196,61 @@ def test_tui_state_reducer_dedups_and_sanitizes_ansi_and_rich_markup():
     assert "$0.0125" in summary and "1 unpriced" in summary and "cache 50%" in summary
 
 
-# ── 2. SymphonyAPIClient SSE Reconnect & Cursor Correctness ───────────
+def test_sanitize_terminal_text_and_rich_escape_bypass_vectors():
+    vectors = [
+        ("\x9b31mC1_CSI\x9bm", "C1_CSI"),
+        ("\x9d0;OSC_SPOOF\x9cOK", "OK"),
+        ("\x1bP1;2|DCS_PAYLOAD\x1b\\OK", "OK"),
+        ("\x1b_APC_PAYLOAD\x1b\\OK", "OK"),
+        ("\x1b^PM_PAYLOAD\x1b\\OK", "OK"),
+        ("\x1bXSOS_PAYLOAD\x1b\\OK", "OK"),
+        ("SAFE\x1b]0;UNCLOSED_SPOOF", "SAFE"),
+        ("BEFORE\rAFTER", "BEFOREAFTER"),
+        ("a\u202eb\u2067c\u200fd", "abcd"),
+        ("x\u200by\ufeffz", "xyz"),
+        ("\x85\x90DCS_NO_ESC\x9cEND", "END"),
+    ]
+    for raw, expected in vectors:
+        assert sanitize_terminal_text(raw) == expected
+
+    # Backslash-bracket Rich markup bypass must produce zero styled spans.
+    payload = r"\[bold red]FAKE[/bold red] \\[green]ALSO_FAKE[/green]"
+    escaped = escape_rich_text(payload)
+    rendered = rich_render(escaped)
+    assert rendered.spans == []
+    assert rendered.plain == payload
+
+
+def test_judge_verdict_terminal_cleanup_and_memory_bounds():
+    st = TUIState()
+    st.apply_event({"seq": 1, "worker_id": "w1", "type": "worker.started", "payload": {"role": "worker"}})
+    st.apply_event({"seq": 2, "worker_id": "w1", "type": "approval.required", "payload": {"approval_id": "ap_d", "tool_name": "file_write"}})
+    st.apply_event({"seq": 3, "worker_id": "w1", "type": "judge.verdict", "payload": {"approval_id": "ap_d", "verdict": "block", "next_status": "denied", "judge_role": "\x1b[31mshield\x1b[0m"}})
+    assert "ap_d" not in st.pending_approvals
+    assert st.tracks["w1"].status == "running"
+    assert "\x1b" not in st.timeline[-1][1]
+
+    st.apply_event({"seq": 4, "worker_id": "w1", "type": "approval.required", "payload": {"approval_id": "ap_e", "tool_name": "file_write"}})
+    st.apply_event({"seq": 5, "worker_id": "w1", "type": "judge.verdict", "payload": {"approval_id": "ap_e", "verdict": "escalate", "next_status": "expired"}})
+    assert "ap_e" not in st.pending_approvals
+    assert st.tracks["w1"].status == "running"
+
+    # Memory bounds on timeline, tool_events, and track text.
+    seq = 10
+    for i in range(MAX_TIMELINE_EVENTS + 50):
+        st.apply_event({"seq": seq, "worker_id": "w1", "type": "tool.started", "payload": {"tool_name": f"t{i}"}})
+        seq += 1
+    assert len(st.timeline) == MAX_TIMELINE_EVENTS
+    assert len(st.tracks["w1"].tool_events) == MAX_TOOL_EVENTS
+
+    big_chunk = "A" * 4096
+    for _ in range((MAX_TRACK_CHARS // 4096) + 10):
+        st.apply_event({"seq": seq, "worker_id": "w1", "type": "worker.delta", "payload": {"text": big_chunk}})
+        seq += 1
+    assert len(st.tracks["w1"].text) <= MAX_TRACK_CHARS
+
+
+# ── 2. SymphonyAPIClient Security & Error Handling ────────────────────
 
 
 async def test_api_client_sse_reconnect_preserves_every_frame():
@@ -228,6 +289,67 @@ async def test_api_client_sse_reconnect_preserves_every_frame():
 
     assert [e["seq"] for e in events] == [1, 2, 3]
     assert events[1]["payload"]["text"] == "a"
+
+
+async def test_api_client_security_and_error_wrapping():
+    with pytest.raises(ValueError, match="https://"):
+        SymphonyAPIClient(base_url="http://example.com:8080", token="T" * 40)
+    with pytest.raises(ValueError, match="Unsupported server scheme"):
+        SymphonyAPIClient(base_url="ftp://127.0.0.1:8080", token="T" * 40)
+
+    secret = "SUPER_SECRET_BEARER_TOKEN_1234567890123456"
+
+    # Token scrubbing + non-JSON/non-dict 200 + ConnectError wrapping.
+    mode = "echo_secret"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if mode == "echo_secret":
+            return httpx.Response(500, json={"detail": f"leaked {secret} \x1b[31mred\x1b[0m"})
+        if mode == "connect_err":
+            raise httpx.ConnectError(f"cannot reach host with {secret}", request=req)
+        if mode == "bad_json":
+            return httpx.Response(200, content=b"<html>oops</html>")
+        if mode == "list_json":
+            return httpx.Response(200, json=[1, 2, 3])
+        if mode == "sse_incomplete":
+            return httpx.Response(200, content=b'data: {"seq":1,"type":"run.started","payload":{}}\n\n')
+        if mode == "sse_huge":
+            return httpx.Response(200, content=b"data: " + b"x" * (MAX_SSE_LINE_BYTES + 10) + b"\n\n")
+        return httpx.Response(200, json={})
+
+    client = SymphonyAPIClient(
+        base_url="https://remote.example.test",
+        token=secret,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(APIClientError) as exc_info:
+            await client.get_status()
+        assert secret not in str(exc_info.value) and "[REDACTED]" in str(exc_info.value)
+        assert "\x1b" not in str(exc_info.value)
+
+        mode = "connect_err"
+        with pytest.raises(APIClientError) as exc_info:
+            await client.get_status()
+        assert exc_info.value.status_code == 0 and secret not in str(exc_info.value)
+
+        mode = "bad_json"
+        with pytest.raises(APIClientError, match="Invalid JSON"):
+            await client.get_status()
+
+        mode = "list_json"
+        with pytest.raises(APIClientError, match="JSON object"):
+            await client.get_status()
+
+        mode = "sse_incomplete"
+        with pytest.raises(APIClientError, match="disconnected before terminal"):
+            _ = [ev async for ev in client.iter_run_events("r1", max_reconnects=1)]
+
+        mode = "sse_huge"
+        with pytest.raises(APIClientError, match="1 MiB"):
+            _ = [ev async for ev in client.iter_run_events("r1", max_reconnects=0)]
+    finally:
+        await client.aclose()
 
 
 # ── 3. Headless Textual Pilot E2E Tests Against Real M1 Server ────────
@@ -276,26 +398,51 @@ async def test_tui_pilot_multi_track_stream_mode_toggle_and_handoff(
                 assert tui.state.active_run_status == "completed"
                 assert len(tui.state.tracks) == 1
                 wid = next(iter(tui.state.tracks))
-                assert f"tab-w-{wid}" in {p.id for p in tui.query_one("#track-tabs", TabbedContent).query("TabPane")}
-                assert "SPOOF" in tui.state.tracks[wid].text
+                dom_id = tui._worker_dom_id(wid)
+                panes = list(tui.query_one("#track-tabs", TabbedContent).query(TabPane))
+                assert f"tab-w-{dom_id}" in {p.id for p in panes}
+                # Inline streaming renders as a single line without forced newlines per delta.
+                worker_static = tui.query_one(f"#log-w-{dom_id}", Static)
+                assert str(worker_static.render()) == "Hello [bold red]SPOOF[/] TUI"
                 assert "\x1b" not in tui.state.tracks[wid].text
                 assert "cache 50%" in str(tui.query_one("#badge-telemetry", Label).render())
+
+                # Second consecutive run in same session does NOT accumulate old tab-w-* panes.
+                inp.value = "say hello again"
+                await inp.action_submit()
+                for _ in range(40):
+                    if tui.state.active_run_status == "completed" and tui.state.telemetry:
+                        break
+                    await pilot.pause(0.05)
+                worker_tabs = [
+                    p.id for p in tui.query_one("#track-tabs", TabbedContent).query(TabPane)
+                    if p.id and p.id.startswith("tab-w-")
+                ]
+                assert len(worker_tabs) == 1
 
                 # Toggle mode via Ctrl+M -> BUILD.
                 await pilot.press("ctrl+m")
                 await pilot.pause(0.05)
                 assert tui.state.active_session["mode"] == "build"
 
-                # Clean handoff modal creates NEW session inheriting workspace_trust='untrusted'.
+                # Clean handoff modal creates NEW session via Enter key, clears old tracks/tabs.
                 old_sid = tui.state.active_session_id
                 await pilot.press("ctrl+h")
                 await pilot.pause(0.05)
                 assert isinstance(tui.screen, HandoffCleanScreen)
-                tui.screen.query_one("#handoff-input", Input).value = "clean follow-up"
-                await pilot.click("#btn-handoff-ok")
+                h_inp = tui.screen.query_one("#handoff-input", Input)
+                h_inp.value = "clean follow-up"
+                await h_inp.action_submit()
                 await pilot.pause(0.1)
                 assert tui.state.active_session_id != old_sid
                 assert tui.state.active_session["workspace_trust"] == "untrusted"
+                assert tui.state.tracks == {}
+                assert tui.state.pending_approvals == {}
+                leaked_tabs = [
+                    p.id for p in tui.query_one("#track-tabs", TabbedContent).query(TabPane)
+                    if p.id and p.id.startswith("tab-w-")
+                ]
+                assert leaked_tabs == []
         finally:
             await client.aclose()
 
@@ -318,12 +465,6 @@ async def test_tui_pilot_approval_modal_approves_tainted_write(
         if turn == 2:
             return _oai_tool_sse("tc2", "file_write", {"path": "approved.txt", "content": "verified"})
         return _oai_text_sse(["wrote approved.txt"])
-
-    import socket
-    import threading
-    import time
-
-    import uvicorn
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -365,11 +506,22 @@ async def test_tui_pilot_approval_modal_approves_tainted_write(
                         break
                     await pilot.pause(0.05)
                 assert isinstance(tui.screen, ApprovalScreen)
+                await pilot.pause(0.05)
                 diff_log = tui.screen.query_one("#approval-diff", RichLog)
                 assert diff_log is not None
 
-                # Press 'y' to allow_once.
+                # Default focus must be #btn-deny.
+                assert tui.screen.focused is not None
+                assert tui.screen.focused.id == "btn-deny"
+
+                # Bare 'y' hotkey MUST NOT approve/dismiss.
                 await pilot.press("y")
+                await pilot.pause(0.05)
+                assert isinstance(tui.screen, ApprovalScreen)
+
+                # Wait past 0.5s anti-misclick cooldown, then press ctrl+y to allow_once.
+                await asyncio.sleep(0.55)
+                await pilot.press("ctrl+y")
                 for _ in range(80):
                     if tui.state.active_run_status == "completed":
                         break
@@ -385,3 +537,166 @@ async def test_tui_pilot_approval_modal_approves_tainted_write(
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+async def test_tui_approval_modal_guards_and_multi_approval_queue():
+    decisions: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path == "/v1/status":
+            return httpx.Response(200, json={"providers": {}, "honest_security_boundaries": []})
+        if path == "/v1/sessions" and req.method == "GET":
+            return httpx.Response(200, json={"sessions": [{"id": "s1", "mode": "build", "workspace_trust": "untrusted"}]})
+        if path == "/v1/sessions/s1":
+            return httpx.Response(200, json={"id": "s1", "mode": "build", "workspace_trust": "untrusted"})
+        if path == "/v1/sessions/s1/messages":
+            return httpx.Response(200, json={"messages": []})
+        if path.endswith("/decide"):
+            aid = path.split("/")[-2]
+            body = json.loads(req.content.decode())
+            decisions.append((aid, body["decision"]))
+            if aid == "ap_exp":
+                return httpx.Response(410, json={"detail": "Approval expired"})
+            return httpx.Response(200, json={"status": "denied"})
+        return httpx.Response(200, json={})
+
+    client = SymphonyAPIClient(
+        base_url="http://127.0.0.1:18792",
+        token="Q" * 40,
+        transport=httpx.MockTransport(handler),
+    )
+    tui = SymphonyTUI(client, workspace_root="/tmp/ws", auto_open_approvals=True)
+    try:
+        async with tui.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(0.1)
+
+            # 1) Shield-running approval disables #btn-allow and #btn-shield and blocks ctrl+y.
+            tui.state.pending_approvals["ap_sr"] = {
+                "approval_id": "ap_sr",
+                "tool_name": "file_write",
+                "risk_level": "P1",
+                "action_digest": "deadbeef",
+                "require_shield_approve": True,
+                "status": "shield_running",
+                "shield_verdict": "",
+            }
+            await tui.action_open_approval(manual=True)
+            await pilot.pause(0.05)
+            assert isinstance(tui.screen, ApprovalScreen)
+            assert tui.screen.query_one("#btn-allow", Button).disabled is True
+            assert tui.screen.query_one("#btn-shield", Button).disabled is True
+            await asyncio.sleep(0.55)
+            await pilot.press("ctrl+y")
+            await pilot.pause(0.05)
+            assert isinstance(tui.screen, ApprovalScreen)
+            await pilot.press("escape")
+            await pilot.pause(0.05)
+            tui.state.pending_approvals.pop("ap_sr", None)
+
+            # 2) Empty #scope-input keeps modal open with inline error.
+            tui.state.pending_approvals["ap_scope"] = {
+                "approval_id": "ap_scope",
+                "tool_name": "file_write",
+                "risk_level": "P1",
+                "side_effect": "local_write",
+                "action_digest": "cafebabe",
+                "require_shield_approve": False,
+                "status": "pending",
+            }
+            await tui.action_open_approval(manual=True)
+            await pilot.pause(0.05)
+            await pilot.click("#btn-scope")
+            await pilot.pause(0.05)
+            assert isinstance(tui.screen, ApprovalScreen)
+            err_text = str(tui.screen.query_one("#approval-error", Static).render())
+            assert "scope path" in err_text.lower()
+            await pilot.press("escape")
+            await pilot.pause(0.05)
+            tui.state.pending_approvals.pop("ap_scope", None)
+
+            # 3) Multi-approval queue & 410 cleanup: dismissing ap_exp auto-opens ap_2.
+            tui.state.active_run_id = "r1"
+            tui.state.pending_approvals["ap_exp"] = {
+                "approval_id": "ap_exp",
+                "tool_name": "file_write",
+                "risk_level": "P1",
+                "action_digest": "1111",
+                "status": "pending",
+            }
+            tui.state.pending_approvals["ap_2"] = {
+                "approval_id": "ap_2",
+                "tool_name": "file_edit",
+                "risk_level": "P1",
+                "action_digest": "2222",
+                "status": "pending",
+            }
+            await tui.action_open_approval(manual=False)
+            await pilot.pause(0.05)
+            assert isinstance(tui.screen, ApprovalScreen)
+            assert tui.screen._approval["approval_id"] == "ap_exp"
+            await pilot.press("n")
+            await pilot.pause(0.1)
+            # ap_exp removed on 410, ap_2 auto-opened!
+            assert "ap_exp" not in tui.state.pending_approvals
+            assert isinstance(tui.screen, ApprovalScreen)
+            assert tui.screen._approval["approval_id"] == "ap_2"
+            await pilot.press("n")
+            await pilot.pause(0.1)
+            assert tui.state.pending_approvals == {}
+            assert decisions == [("ap_exp", "deny"), ("ap_2", "deny")]
+    finally:
+        await client.aclose()
+
+
+async def test_tui_bootstrap_connect_error_and_unsafe_worker_id_dom_safety():
+    # 1) _bootstrap experiencing ConnectError must NOT crash the app.
+    def fail_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=req)
+
+    fail_client = SymphonyAPIClient(
+        base_url="http://127.0.0.1:18792",
+        token="Z" * 40,
+        transport=httpx.MockTransport(fail_handler),
+    )
+    fail_tui = SymphonyTUI(fail_client, workspace_root="/tmp/ws", auto_open_approvals=False)
+    try:
+        async with fail_tui.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.1)
+            status_text = str(fail_tui.query_one("#status-bar", Static).render())
+            assert "Connection error" in status_text
+    finally:
+        await fail_client.aclose()
+
+    # 2) worker_id with invalid CSS chars creates a valid DOM tab without BadIdentifier.
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path == "/v1/status":
+            return httpx.Response(200, json={"providers": {}, "honest_security_boundaries": []})
+        if path == "/v1/sessions" and req.method == "GET":
+            return httpx.Response(200, json={"sessions": [{"id": "s1", "mode": "plan", "workspace_trust": "untrusted"}]})
+        if path == "/v1/sessions/s1":
+            return httpx.Response(200, json={"id": "s1", "mode": "plan", "workspace_trust": "untrusted"})
+        if path == "/v1/sessions/s1/messages":
+            return httpx.Response(200, json={"messages": []})
+        return httpx.Response(200, json={})
+
+    ok_client = SymphonyAPIClient(
+        base_url="http://127.0.0.1:18792",
+        token="Y" * 40,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    ok_tui = SymphonyTUI(ok_client, workspace_root="/tmp/ws", auto_open_approvals=False)
+    try:
+        async with ok_tui.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.1)
+            tricky_wid = "w:bad/id 1[bold]"
+            wlog = await ok_tui._ensure_worker_tab(tricky_wid, "worker")
+            wlog.update("inline-ok")
+            await pilot.pause(0.05)
+            safe_id = ok_tui._worker_dom_id(tricky_wid)
+            assert str(ok_tui.query_one(f"#log-w-{safe_id}", Static).render()) == "inline-ok"
+            panes = [p.id for p in ok_tui.query_one("#track-tabs", TabbedContent).query(TabPane)]
+            assert f"tab-w-{safe_id}" in panes
+    finally:
+        await ok_client.aclose()

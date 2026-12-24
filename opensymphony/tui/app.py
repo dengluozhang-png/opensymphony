@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 from typing import Any, ClassVar
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -38,54 +40,112 @@ _TRACK_STYLE: dict[str, str] = {
     "err": "bold #f85149",
 }
 
+_TERMINAL_DECISIONS = frozenset({"allow_once", "allow_for_run_scope", "deny"})
+
 
 class ApprovalScreen(ModalScreen[dict[str, Any] | None]):
     """Modal HITL approval dialog displaying sanitized diff_preview, taint_chain, and Shield verdict."""
 
+    ALLOW_COOLDOWN_S: ClassVar[float] = 0.5
     BINDINGS: ClassVar[list[Binding]] = [
-        Binding("y", "allow_once", "Allow once"),
+        Binding("ctrl+y", "allow_once", "Allow once"),
         Binding("s", "escalate", "Escalate to Shield"),
         Binding("n", "deny", "Deny"),
-        Binding("escape", "deny", "Deny"),
+        Binding("escape", "cancel", "Close"),
     ]
 
     def __init__(self, approval: dict[str, Any]) -> None:
         super().__init__()
-        self._approval = approval
+        self._approval = dict(approval)
+        self._opened_at = time.monotonic()
+        self._require_shield = bool(self._approval.get("require_shield_approve"))
+        self._shield_verdict = sanitize_terminal_text(
+            self._approval.get("shield_verdict", "") or ""
+        )
+        self._ap_status = sanitize_terminal_text(
+            self._approval.get("status", "pending") or "pending"
+        )
+        self._allow_blocked = self._ap_status == "shield_running" or (
+            self._require_shield and self._shield_verdict != "approve"
+        )
+        self._shield_disabled = self._ap_status in ("shield_running", "shield_reviewed")
+        tool_name = sanitize_terminal_text(self._approval.get("tool_name", "") or "")
+        risk = sanitize_terminal_text(self._approval.get("risk_level", "") or "")
+        side_effect = sanitize_terminal_text(self._approval.get("side_effect", "") or "")
+        self._can_scope = (
+            risk == "P1"
+            and not self._require_shield
+            and tool_name != "web_fetch"
+            and (not side_effect or side_effect == "local_write")
+            and self._ap_status != "shield_running"
+        )
 
     def compose(self) -> ComposeResult:
         ap = self._approval
-        tool_name = escape_rich_text(ap.get("tool_name", ""))
-        risk = escape_rich_text(ap.get("risk_level", ""))
+        tool_name = sanitize_terminal_text(ap.get("tool_name", "") or "")
+        risk = sanitize_terminal_text(ap.get("risk_level", "") or "")
         tainted = bool(ap.get("tainted"))
-        taint_chain = escape_rich_text(ap.get("taint_chain") or ap.get("taint_ids") or [])
-        digest = escape_rich_text(str(ap.get("action_digest", ""))[:16])
-        verdict = escape_rich_text(ap.get("shield_verdict", "") or "none")
-        findings = escape_rich_text(json.dumps(ap.get("shield_findings") or [], ensure_ascii=False))
+        taint_chain = sanitize_terminal_text(
+            ap.get("taint_chain") or ap.get("taint_ids") or []
+        )
+        digest = sanitize_terminal_text(str(ap.get("action_digest", ""))[:16])
+        verdict = self._shield_verdict or "none"
+        findings = sanitize_terminal_text(
+            json.dumps(ap.get("shield_findings") or [], ensure_ascii=False)
+        )
         diff_raw = ap.get("diff_preview", "")
-        can_scope = risk == "P1" and not bool(ap.get("require_shield_approve")) and tool_name != "web_fetch"
 
         with Vertical(id="approval-dialog"):
-            yield Label(f"APPROVAL REQUIRED — {tool_name} ({risk})", id="approval-title")
-            yield Static(
-                f"digest={digest}…  tainted={tainted}  taints={taint_chain}\n"
-                f"shield_verdict={verdict}  findings={findings}",
-                id="approval-meta",
+            yield Label(
+                f"APPROVAL REQUIRED — {tool_name} ({risk})",
+                id="approval-title",
+                markup=False,
             )
-            log = RichLog(id="approval-diff", markup=False, wrap=True)
+            yield Static(
+                f"status={self._ap_status}  digest={digest}…  tainted={tainted}  taints={taint_chain}\n"
+                f"require_shield={self._require_shield}  shield_verdict={verdict}  findings={findings}",
+                id="approval-meta",
+                markup=False,
+            )
+            log = RichLog(id="approval-diff", markup=False, wrap=True, max_lines=2000)
             log.write(sanitize_terminal_text(diff_raw))
             yield log
-            if can_scope:
+            if self._can_scope:
                 yield Input(
-                    placeholder="Optional explicit scope_paths CSV (e.g. src/api/,docs/guide.md) for Run Scope",
+                    placeholder="Explicit scope_paths CSV (e.g. src/api/,docs/guide.md) for Run Scope",
                     id="scope-input",
                 )
+            yield Static("", id="approval-error", markup=False)
             with Horizontal(id="approval-actions"):
-                yield Button("Allow Once [y]", id="btn-allow", variant="success")
-                if can_scope:
+                yield Button(
+                    "Allow Once [ctrl+y]",
+                    id="btn-allow",
+                    variant="success",
+                    disabled=self._allow_blocked,
+                )
+                if self._can_scope:
                     yield Button("Run Scope", id="btn-scope", variant="primary")
-                yield Button("Escalate Shield [s]", id="btn-shield", variant="warning")
+                yield Button(
+                    "Escalate Shield [s]",
+                    id="btn-shield",
+                    variant="warning",
+                    disabled=self._shield_disabled,
+                )
                 yield Button("Deny [n]", id="btn-deny", variant="error")
+
+    def on_mount(self) -> None:
+        self._opened_at = time.monotonic()
+        self.query_one("#btn-deny", Button).focus()
+        if self._allow_blocked:
+            reason = (
+                "Shield review is currently running; Allow Once is disabled."
+                if self._ap_status == "shield_running"
+                else "Shield approval is required before allowing this action."
+            )
+            self._set_error(reason)
+
+    def _set_error(self, msg: str) -> None:
+        self.query_one("#approval-error", Static).update(sanitize_terminal_text(msg))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
@@ -94,21 +154,51 @@ class ApprovalScreen(ModalScreen[dict[str, Any] | None]):
         elif bid == "btn-shield":
             self.action_escalate()
         elif bid == "btn-scope":
+            if not self._can_scope:
+                self._set_error("Run Scope is not permitted for this approval.")
+                return
             scope_in = self.query("#scope-input")
-            raw = scope_in.first().value if scope_in else ""
+            inp = scope_in.first() if scope_in else None
+            raw = inp.value if isinstance(inp, Input) else ""
             scopes = [s.strip() for s in raw.split(",") if s.strip()]
+            if not scopes:
+                self._set_error(
+                    "Enter at least one explicit scope path (e.g. src/api/,docs/guide.md)."
+                )
+                if isinstance(inp, Input):
+                    inp.focus()
+                return
             self.dismiss({"decision": "allow_for_run_scope", "scope_paths": scopes})
         else:
             self.action_deny()
 
     def action_allow_once(self) -> None:
+        if self._allow_blocked:
+            reason = (
+                "Shield review is currently running; cannot allow yet."
+                if self._ap_status == "shield_running"
+                else "Shield approval is required before allowing this action."
+            )
+            self._set_error(reason)
+            return
+        elapsed = time.monotonic() - self._opened_at
+        if elapsed < self.ALLOW_COOLDOWN_S:
+            remaining = self.ALLOW_COOLDOWN_S - elapsed
+            self._set_error(f"Review before approving ({remaining:.2f}s cooldown remaining).")
+            return
         self.dismiss({"decision": "allow_once"})
 
     def action_escalate(self) -> None:
+        if self._shield_disabled:
+            self._set_error(f"Cannot escalate while status={self._ap_status}.")
+            return
         self.dismiss({"decision": "escalate_to_shield"})
 
     def action_deny(self) -> None:
         self.dismiss({"decision": "deny"})
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class HandoffCleanScreen(ModalScreen[str | None]):
@@ -118,20 +208,33 @@ class HandoffCleanScreen(ModalScreen[str | None]):
 
     def __init__(self, workspace_trust: str) -> None:
         super().__init__()
-        self._trust = workspace_trust
+        self._trust = sanitize_terminal_text(workspace_trust)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="handoff-dialog"):
-            yield Label("CLEAN HANDOFF (New Session Fork)", id="handoff-title")
+            yield Label(
+                "CLEAN HANDOFF (New Session Fork)",
+                id="handoff-title",
+                markup=False,
+            )
             yield Static(
-                f"Creates a NEW session inheriting workspace_trust={escape_rich_text(self._trust)}.\n"
+                f"Creates a NEW session inheriting workspace_trust={self._trust}.\n"
                 "Does NOT clear parent taint or delete disk tainted_artifacts.",
                 id="handoff-warning",
+                markup=False,
             )
-            yield Input(placeholder="Enter reviewed clean prompt (<= 16 KiB)…", id="handoff-input")
+            yield Input(
+                placeholder="Enter reviewed clean prompt (<= 16 KiB)…",
+                id="handoff-input",
+            )
             with Horizontal(id="handoff-actions"):
                 yield Button("Cancel", id="btn-handoff-cancel")
                 yield Button("Fork Clean Session", id="btn-handoff-ok", variant="warning")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "handoff-input":
+            val = event.value.strip()
+            self.dismiss(val or None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-handoff-ok":
@@ -174,45 +277,93 @@ class SymphonyTUI(App[None]):
         self.state = TUIState()
         self._sse_task: asyncio.Task[None] | None = None
         self._worker_panes: set[str] = set()
+        self._worker_dom_ids: dict[str, str] = {}
         self._approval_modal_open = False
+        self._inflight_approvals: set[str] = set()
+
+    def _worker_dom_id(self, worker_id: str) -> str:
+        dom_id = self._worker_dom_ids.get(worker_id)
+        if dom_id is None:
+            dom_id = hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:12]
+            self._worker_dom_ids[worker_id] = dom_id
+        return dom_id
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top-bar"):
-            yield Label("OpenSymphony M2", id="top-title")
-            yield Label("UNTRUSTED", id="badge-trust", classes="badge-tainted")
-            yield Label("PLAN", id="badge-mode", classes="badge-plan")
-            yield Label("CLEAN", id="badge-taint", classes="badge-clean")
-            yield Label("IDLE", id="badge-run", classes="badge-neutral")
-            yield Label("$0.0000 | cache 0%", id="badge-telemetry", classes="badge-neutral")
+            yield Label("OpenSymphony M2", id="top-title", markup=False)
+            yield Label("UNTRUSTED", id="badge-trust", classes="badge-tainted", markup=False)
+            yield Label("PLAN", id="badge-mode", classes="badge-plan", markup=False)
+            yield Label("CLEAN", id="badge-taint", classes="badge-clean", markup=False)
+            yield Label("IDLE", id="badge-run", classes="badge-neutral", markup=False)
+            yield Label(
+                "$0.0000 | cache 0%",
+                id="badge-telemetry",
+                classes="badge-neutral",
+                markup=False,
+            )
 
         with Horizontal(id="workspace-row"):
             with Vertical(id="sidebar"):
-                yield Label("SESSIONS", classes="sidebar-heading")
+                yield Label("SESSIONS", classes="sidebar-heading", markup=False)
                 yield ListView(id="session-list")
-                yield Label("TRACKS", classes="sidebar-heading")
+                yield Label("TRACKS", classes="sidebar-heading", markup=False)
                 yield ListView(id="track-list")
 
             with Vertical(id="main-pane"), TabbedContent(id="track-tabs"):
                 with TabPane("All Tracks", id="tab-all"):
-                    yield RichLog(id="all-tracks-log", markup=True, wrap=True)
+                    yield RichLog(id="all-tracks-log", markup=True, wrap=True, max_lines=2000)
                 with TabPane("Telemetry", id="tab-telemetry"):
-                    yield RichLog(id="telemetry-view", markup=False, wrap=True)
+                    yield RichLog(id="telemetry-view", markup=False, wrap=True, max_lines=2000)
 
         with Horizontal(id="composer-bar"):
             yield Input(
                 placeholder="Prompt (or @scout/@plan/@crit/@shield ..., /mode plan|build, /handoff, /cancel)",
                 id="prompt-input",
             )
-        yield Static("Connecting…", id="status-bar")
+        yield Static("Connecting…", id="status-bar", markup=False)
         yield Footer()
 
     async def on_mount(self) -> None:
         await self._bootstrap()
 
     async def on_unmount(self) -> None:
-        if self._sse_task is not None and not self._sse_task.done():
-            self._sse_task.cancel()
-            await asyncio.gather(self._sse_task, return_exceptions=True)
+        await self._cancel_sse_task()
+
+    async def _cancel_sse_task(self) -> None:
+        task = self._sse_task
+        self._sse_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _reset_run_view(
+        self,
+        *,
+        run_id: str = "",
+        mode: str | None = None,
+        clear_all_log: bool = False,
+    ) -> None:
+        await self._cancel_sse_task()
+        tabs = self.query_one("#track-tabs", TabbedContent)
+        tab_ids = [
+            pane.id
+            for pane in tabs.query(TabPane)
+            if pane.id and pane.id.startswith("tab-w-")
+        ]
+        for tab_id in tab_ids:
+            await tabs.remove_pane(tab_id)
+        self._worker_panes.clear()
+        self._worker_dom_ids.clear()
+        self._inflight_approvals.clear()
+        self.state.reset_for_run(
+            run_id,
+            self.state.active_run_mode if mode is None else mode,
+        )
+        self.query_one("#telemetry-view", RichLog).clear()
+        if clear_all_log:
+            self.query_one("#all-tracks-log", RichLog).clear()
+        await self._refresh_sidebar()
+        self._refresh_header()
 
     async def _bootstrap(self) -> None:
         try:
@@ -237,15 +388,19 @@ class SymphonyTUI(App[None]):
 
     async def _select_session(self, session_id: str) -> None:
         sess = await self.client.get_session(session_id)
+        msgs = await self.client.list_session_messages(session_id)
+        await self._reset_run_view(
+            run_id="",
+            mode=sanitize_terminal_text(sess.get("mode", "plan")),
+            clear_all_log=True,
+        )
         self.state.active_session_id = session_id
         self.state.active_session = sess
-        self.state.active_run_mode = str(sess.get("mode", "plan"))
+        self.state.active_run_mode = sanitize_terminal_text(sess.get("mode", "plan"))
         self.state.run_tainted = bool(sess.get("tainted"))
-        self.state.taint_ids = list(sess.get("taint_ids") or [])
-        msgs = await self.client.list_session_messages(session_id)
+        self.state.taint_ids = [sanitize_terminal_text(x) for x in (sess.get("taint_ids") or [])]
         self.state.history_messages = msgs
         all_log = self.query_one("#all-tracks-log", RichLog)
-        all_log.clear()
         for m in msgs:
             role = escape_rich_text(m.get("role", "user"))
             content = m.get("content")
@@ -261,24 +416,28 @@ class SymphonyTUI(App[None]):
             sid = str(s.get("id", ""))
             mark = "● " if sid == self.state.active_session_id else "  "
             t_flag = " !" if s.get("tainted") else ""
-            label = f"{mark}{sid[:12]} [{s.get('mode', 'plan')}]{t_flag}"
-            await sess_list.append(ListItem(Label(escape_rich_text(label)), name=sid))
+            label = sanitize_terminal_text(
+                f"{mark}{sid[:12]} [{s.get('mode', 'plan')}]{t_flag}"
+            )
+            await sess_list.append(ListItem(Label(label, markup=False), name=sid))
 
         track_list = self.query_one("#track-list", ListView)
         await track_list.clear()
         for wid, tr in self.state.tracks.items():
             t_flag = " !" if tr.tainted else ""
-            label = f"{tr.role}:{wid[:8]} ({tr.status}){t_flag}"
-            await track_list.append(ListItem(Label(escape_rich_text(label)), name=wid))
+            label = sanitize_terminal_text(f"{tr.role}:{wid[:8]} ({tr.status}){t_flag}")
+            await track_list.append(ListItem(Label(label, markup=False), name=wid))
 
     def _refresh_header(self) -> None:
         sess = self.state.active_session
-        trust = str(sess.get("workspace_trust", "untrusted")).upper()
+        trust = sanitize_terminal_text(sess.get("workspace_trust", "untrusted")).upper()
         badge_trust = self.query_one("#badge-trust", Label)
         badge_trust.update(trust)
         badge_trust.set_classes("badge-clean" if trust == "TRUSTED" else "badge-tainted")
 
-        mode = str(self.state.active_run_mode or sess.get("mode", "plan")).upper()
+        mode = sanitize_terminal_text(
+            self.state.active_run_mode or sess.get("mode", "plan")
+        ).upper()
         badge_mode = self.query_one("#badge-mode", Label)
         badge_mode.update(mode)
         badge_mode.set_classes("badge-build" if mode == "BUILD" else "badge-plan")
@@ -291,26 +450,36 @@ class SymphonyTUI(App[None]):
             badge_taint.update("CLEAN")
             badge_taint.set_classes("badge-clean")
 
-        self.query_one("#badge-run", Label).update(self.state.active_run_status.upper())
-        self.query_one("#badge-telemetry", Label).update(self.state.format_telemetry_summary())
+        self.query_one("#badge-run", Label).update(
+            sanitize_terminal_text(self.state.active_run_status).upper()
+        )
+        self.query_one("#badge-telemetry", Label).update(
+            sanitize_terminal_text(self.state.format_telemetry_summary())
+        )
 
     def _set_status(self, text: str) -> None:
         self.state.status_line = sanitize_terminal_text(text)
         self.query_one("#status-bar", Static).update(self.state.status_line)
 
-    async def _ensure_worker_tab(self, worker_id: str, role: str) -> RichLog:
-        tab_id = f"tab-w-{worker_id}"
-        log_id = f"log-w-{worker_id}"
+    async def _ensure_worker_tab(self, worker_id: str, role: str) -> Static:
+        safe_id = self._worker_dom_id(worker_id)
+        tab_id = f"tab-w-{safe_id}"
+        log_id = f"log-w-{safe_id}"
         if worker_id not in self._worker_panes:
             self._worker_panes.add(worker_id)
             tabs = self.query_one("#track-tabs", TabbedContent)
+            clean_role = escape_rich_text(role or "worker")
+            clean_wid = escape_rich_text(sanitize_terminal_text(worker_id)[:6])
             pane = TabPane(
-                escape_rich_text(f"{role}:{worker_id[:6]}"),
-                RichLog(id=log_id, markup=False, wrap=True, classes="worker-log"),
+                f"{clean_role}:{clean_wid}",
+                VerticalScroll(
+                    Static("", id=log_id, markup=False, classes="worker-log"),
+                    classes="worker-scroll",
+                ),
                 id=tab_id,
             )
             await tabs.add_pane(pane)
-        return self.query_one(f"#{log_id}", RichLog)
+        return self.query_one(f"#{log_id}", Static)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "prompt-input":
@@ -349,11 +518,12 @@ class SymphonyTUI(App[None]):
                 self.state.active_session_id, kind="single", prompt=raw
             )
             rid = str(run["id"])
-            self.state.reset_for_run(rid, str(run.get("mode", "plan")))
-            self._refresh_header()
+            await self._reset_run_view(
+                run_id=rid,
+                mode=sanitize_terminal_text(run.get("mode", "plan")),
+                clear_all_log=False,
+            )
             self._set_status(f"Running {rid}…")
-            if self._sse_task is not None and not self._sse_task.done():
-                self._sse_task.cancel()
             self._sse_task = asyncio.create_task(self._follow_run_events(rid))
         except APIClientError as exc:
             self._set_status(f"Start run failed: {exc}")
@@ -364,6 +534,8 @@ class SymphonyTUI(App[None]):
             async for ev in self.client.iter_run_events(
                 run_id, last_event_id=self.state.last_event_id
             ):
+                if run_id != self.state.active_run_id:
+                    return
                 applied = self.state.apply_event(ev)
                 if not applied:
                     continue
@@ -371,36 +543,58 @@ class SymphonyTUI(App[None]):
                     tag, line = self.state.timeline[-1]
                     style = _TRACK_STYLE.get(tag, "#e6edf3")
                     all_log.write(f"[{style}]{escape_rich_text(line)}[/]")
-                etype = str(ev.get("type", ""))
-                wid = str(ev.get("worker_id", "") or "")
+                etype = sanitize_terminal_text(ev.get("type", ""))
+                wid = sanitize_terminal_text(ev.get("worker_id", "") or "")
                 payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
                 if etype == "worker.started" and wid:
                     await self._ensure_worker_tab(wid, str(payload.get("role", "worker")))
                     await self._refresh_sidebar()
                 elif etype == "worker.delta" and wid:
+                    track = self.state.tracks.get(wid)
                     wlog = await self._ensure_worker_tab(
-                        wid, self.state.tracks[wid].role if wid in self.state.tracks else "worker"
+                        wid, track.role if track is not None else "worker"
                     )
-                    wlog.write(sanitize_terminal_text(payload.get("text", "")))
-                elif etype in ("worker.message_completed", "worker.cancelled", "tool.finished"):
+                    if track is not None:
+                        wlog.update(track.text)
+                elif etype == "worker.message_completed" and wid:
+                    track = self.state.tracks.get(wid)
+                    if track is not None and track.chunks:
+                        wlog = await self._ensure_worker_tab(wid, track.role)
+                        wlog.update(track.text)
                     await self._refresh_sidebar()
-                elif etype == "approval.required" and self.auto_open_approvals:
-                    await self.action_open_approval()
+                elif etype in ("worker.cancelled", "tool.finished"):
+                    await self._refresh_sidebar()
+                elif self.auto_open_approvals and (
+                    etype == "approval.required"
+                    or (
+                        etype == "judge.verdict"
+                        and sanitize_terminal_text(payload.get("next_status", "shield_reviewed"))
+                        == "shield_reviewed"
+                    )
+                ):
+                    await self.action_open_approval(manual=False)
                 self._refresh_header()
 
-            # Fetch final telemetry once the stream closes.
+            if run_id != self.state.active_run_id:
+                return
             try:
-                self.state.telemetry = await self.client.get_run_telemetry(run_id)
+                tel = await self.client.get_run_telemetry(run_id)
+                if run_id != self.state.active_run_id:
+                    return
+                self.state.telemetry = tel
                 tel_log = self.query_one("#telemetry-view", RichLog)
                 tel_log.clear()
-                tel_log.write(json.dumps(self.state.telemetry, indent=2, ensure_ascii=False))
+                tel_log.write(
+                    sanitize_terminal_text(json.dumps(tel, indent=2, ensure_ascii=False))
+                )
                 self._refresh_header()
             except APIClientError:
                 pass
         except asyncio.CancelledError:
             pass
         except APIClientError as exc:
-            self._set_status(f"SSE error: {exc}")
+            if run_id == self.state.active_run_id:
+                self._set_status(f"SSE error: {exc}")
 
     async def _set_mode(self, mode: str) -> None:
         if not self.state.active_session_id:
@@ -408,7 +602,10 @@ class SymphonyTUI(App[None]):
         try:
             sess = await self.client.set_session_mode(self.state.active_session_id, mode)
             self.state.active_session = sess
-            if mode == "plan" or self.state.active_run_status not in ("running", "waiting_approval"):
+            if mode == "plan" or self.state.active_run_status not in (
+                "running",
+                "waiting_approval",
+            ):
                 self.state.active_run_mode = mode
             self._refresh_header()
             self._set_status(f"Session mode set to {mode}")
@@ -438,26 +635,59 @@ class SymphonyTUI(App[None]):
         except APIClientError as exc:
             self._set_status(f"Create session failed: {exc}")
 
-    async def action_open_approval(self) -> None:
+    async def action_open_approval(self, *, manual: bool = True) -> None:
         if self._approval_modal_open or not self.state.pending_approvals:
             return
-        aid, ap = next(iter(self.state.pending_approvals.items()))
+        selected: tuple[str, dict[str, Any]] | None = None
+        for aid, ap in self.state.pending_approvals.items():
+            if aid in self._inflight_approvals:
+                continue
+            status = sanitize_terminal_text(ap.get("status", "pending") or "pending")
+            if not manual and status == "shield_running":
+                continue
+            selected = (aid, ap)
+            break
+        if selected is None:
+            return
+
+        aid, ap = selected
+        run_id_at_open = self.state.active_run_id
         self._approval_modal_open = True
+        self._inflight_approvals.add(aid)
 
         async def _on_dismiss(result: dict[str, Any] | None) -> None:
             self._approval_modal_open = False
+            self._inflight_approvals.discard(aid)
             if result is None:
                 return
+            decision = str(result["decision"])
+            progressed = False
             try:
                 await self.client.decide_approval(
                     aid,
-                    decision=str(result["decision"]),
+                    decision=decision,
                     action_digest=str(ap.get("action_digest", "")),
                     scope_paths=result.get("scope_paths"),
                 )
-                self._set_status(f"Approval {aid[:8]} -> {result['decision']}")
+                if decision in _TERMINAL_DECISIONS:
+                    self.state.pending_approvals.pop(aid, None)
+                    progressed = True
+                elif decision == "escalate_to_shield" and aid in self.state.pending_approvals:
+                    self.state.pending_approvals[aid]["status"] = "shield_running"
+                    progressed = True
+                self._set_status(f"Approval {aid[:8]} -> {decision}")
             except APIClientError as exc:
+                if exc.status_code in (404, 409, 410):
+                    self.state.pending_approvals.pop(aid, None)
+                    progressed = True
                 self._set_status(f"Approval decision failed: {exc}")
+            self._refresh_header()
+            if (
+                progressed
+                and self.auto_open_approvals
+                and run_id_at_open == self.state.active_run_id
+            ):
+                await self.action_open_approval(manual=False)
 
         await self.push_screen(ApprovalScreen(ap), _on_dismiss)
 
@@ -493,9 +723,9 @@ class SymphonyTUI(App[None]):
                 self._set_status(f"Failed loading session: {exc}")
         elif event.list_view.id == "track-list" and event.item.name:
             wid = event.item.name
-            tabs = self.query_one("#track-tabs", TabbedContent)
             if wid in self._worker_panes:
-                tabs.active = f"tab-w-{wid}"
+                tabs = self.query_one("#track-tabs", TabbedContent)
+                tabs.active = f"tab-w-{self._worker_dom_id(wid)}"
 
 
 __all__ = ["ApprovalScreen", "HandoffCleanScreen", "SymphonyTUI"]

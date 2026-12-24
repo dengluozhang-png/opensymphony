@@ -89,11 +89,16 @@ Screen {
     height: 1fr;
 }
 
-#all-tracks-log, #telemetry-view, .worker-log {
+#all-tracks-log, #telemetry-view {
     height: 1fr;
     background: #0d1117;
     border: solid #21262d;
     padding: 0 1;
+}
+
+.worker-log {
+    width: 1fr;
+    height: auto;
 }
 
 #composer-bar {
@@ -155,6 +160,18 @@ ApprovalScreen, HandoffCleanScreen {
     border: solid #30363d;
     padding: 0 1;
     margin-bottom: 1;
+}
+
+#approval-error {
+    color: #f85149;
+    margin-bottom: 1;
+}
+
+.worker-scroll {
+    height: 1fr;
+    background: #0d1117;
+    border: solid #21262d;
+    padding: 0 1;
 }
 
 #scope-input, #handoff-input {
