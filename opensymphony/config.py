@@ -1,21 +1,10 @@
-"""Two-tier trusted configuration loader for OpenSymphony M1.
-
-Security invariants:
-- Always uses ``yaml.safe_load`` (never ``yaml.load``).
-- All Pydantic models use ``ConfigDict(extra="forbid")`` so typos cannot silently
-  disable security toggles.
-- Security-sensitive fields (``state_dir``, ``server``, ``providers``, ``roles``,
-  ``governance``, ``workspace.allowed_roots``, ``workspace.trusted_roots``) can ONLY
-  come from the user-owned trusted config file or environment variables.
-- Untrusted ``<workspace>/symphony.yaml`` (or ``.yml``) can only override
-  non-judge ``default_role_models``, ``method_cards``, ``search_ignore_globs``,
-  and additive ``extra_deny_globs``.
-"""
+"""Two-tier trusted configuration loader for OpenSymphony M1."""
 
 from __future__ import annotations
 
 import ipaddress
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -26,10 +15,16 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .models import RiskLevel, RoleName, RunMode, TrustZone, WorkspaceTrust
+from .models import RiskLevel, RoleName, RunMode, TrustZone, WorkspaceTrust, normalize_key
+from .tools.net_guard import SSRFBlockedError, validate_ip_is_public_unicast
 from .utils.pathsafe import is_within
 
 _METHOD_CARD_RE = re.compile(r"^[a-z0-9_:/-]{1,64}$")
+_ALT_IP_HOST_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$",
+    re.IGNORECASE,
+)
+_MAX_YAML_BYTES = 64 * 1024
 _SENSITIVE_PROJECT_KEYS = frozenset(
     {
         "state_dir",
@@ -72,6 +67,42 @@ def default_state_dir() -> Path:
 
 def _expand_path(raw: str | Path) -> Path:
     return Path(os.path.expanduser(str(raw))).resolve()
+
+
+def _format_host(host: str) -> str:
+    clean = host.rstrip(".").lower()
+    if ":" in clean and not clean.startswith("["):
+        return f"[{clean}]"
+    return clean
+
+
+def _is_loopback_host(host: str) -> bool:
+    clean = host.rstrip(".").lower()
+    if clean == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
+
+
+def normalize_precedent_scope(path_scope: str) -> str:
+    s = path_scope.strip().replace("\\", "/")
+    if not s or any(ch in s for ch in ("*", "?", "[", "]")):
+        raise ValueError(f"Invalid or wildcard path_scope: {path_scope!r}")
+    if len(s) >= 2 and s[1] == ":":
+        raise ValueError(f"Absolute Windows path_scope forbidden: {path_scope!r}")
+    trailing_slash = s.endswith("/")
+    s = s.lstrip("/")
+    norm = posixpath.normpath(s)
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        raise ValueError(f"Invalid or traversing path_scope: {path_scope!r}")
+    if trailing_slash and not norm.endswith("/"):
+        norm += "/"
+    return normalize_key(norm)
 
 
 class _StrictModel(BaseModel):
@@ -123,31 +154,43 @@ class ProviderConfig(_StrictModel):
     def _validate_url(self) -> ProviderConfig:
         parsed = urlparse(self.base_url)
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
-        if not host:
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Provider base_url must not contain userinfo credentials")
+        raw_host = (parsed.hostname or "").rstrip(".").lower()
+        if not raw_host:
             raise ValueError(f"Provider base_url missing host: {self.base_url!r}")
-        if not self.allow_local:
-            if scheme != "https":
+        if self.allow_local:
+            if scheme not in ("http", "https"):
+                raise ValueError(f"Invalid scheme in provider base_url: {self.base_url!r}")
+            if not _is_loopback_host(raw_host):
                 raise ValueError(
-                    f"Provider base_url must use https:// unless allow_local=true: {self.base_url!r}"
+                    f"Provider with allow_local=true must target loopback only, got {raw_host!r}"
                 )
+            return self
+
+        if scheme != "https":
+            raise ValueError(
+                f"Provider base_url must use https:// unless allow_local=true: {self.base_url!r}"
+            )
+        # Reject alternate numeric/hex/octal/shortened IPv4 representations (e.g. 0x7f000001, 127.1).
+        try:
+            ipaddress.ip_address(raw_host)
+            is_std_ip = True
+        except ValueError:
+            is_std_ip = False
+        if is_std_ip:
             try:
-                ip = ipaddress.ip_address(host)
-                if not ip.is_global:
-                    raise ValueError(
-                        f"Provider base_url cannot target non-global IP unless allow_local=true: {host}"
-                    )
-            except ValueError as exc:
-                if "non-global IP" in str(exc):
-                    raise
-        elif scheme not in ("http", "https"):
-            raise ValueError(f"Invalid scheme in provider base_url: {self.base_url!r}")
+                validate_ip_is_public_unicast(raw_host)
+            except SSRFBlockedError as exc:
+                raise ValueError(str(exc)) from exc
+        elif _ALT_IP_HOST_RE.match(raw_host):
+            raise ValueError(f"Non-canonical numeric IP host rejected: {raw_host!r}")
         return self
 
     def canonical_origin(self) -> str:
         parsed = urlparse(self.base_url)
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
+        host = _format_host(parsed.hostname or "")
         port = parsed.port or (443 if scheme == "https" else 80)
         return f"{scheme}://{host}:{port}"
 
@@ -186,6 +229,11 @@ class PolicyPrecedentConfig(_StrictModel):
     reasoning: str = ""
     expires_at: float | None = None
 
+    @field_validator("path_scope")
+    @classmethod
+    def _validate_scope(cls, v: str) -> str:
+        return normalize_precedent_scope(v)
+
 
 class GovernanceConfig(_StrictModel):
     taint_escalation: bool = True
@@ -201,6 +249,14 @@ class GovernanceConfig(_StrictModel):
 class RoleModelOverride(_StrictModel):
     provider: str
     model: str
+
+    @field_validator("model", "provider")
+    @classmethod
+    def _non_empty(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("provider and model must be non-empty")
+        return s
 
 
 class ProjectConfig(_StrictModel):
@@ -239,11 +295,6 @@ class SymphonyConfig(_StrictModel):
         return (prov.canonical_origin(), role.model.strip().lower())
 
     def validate_heterogeneity(self) -> list[str]:
-        """Validate ``must_differ_from`` invariants across roles.
-
-        Returns list of warning messages when degraded heterogeneity is allowed for dev.
-        Raises ConfigError otherwise.
-        """
         warnings: list[str] = []
         for role_name, role in self.roles.items():
             if role.provider not in self.providers:
@@ -269,8 +320,35 @@ class SymphonyConfig(_StrictModel):
         return warnings
 
 
+def _read_yaml_nofollow(path: Path) -> str:
+    if os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError as exc:
+            raise ConfigError(f"Refusing to open config {path}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"Config path is not a regular file: {path}")
+            if st.st_size > _MAX_YAML_BYTES:
+                raise ConfigError(f"Config file exceeds max size ({_MAX_YAML_BYTES} bytes): {path}")
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = -1
+                return f.read(_MAX_YAML_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"Refusing symlink or non-regular config file: {path}")
+    if st.st_size > _MAX_YAML_BYTES:
+        raise ConfigError(f"Config file exceeds max size ({_MAX_YAML_BYTES} bytes): {path}")
+    return path.read_text(encoding="utf-8")
+
+
 def _safe_load_yaml(path: Path) -> dict[str, Any]:
-    raw_text = path.read_text(encoding="utf-8")
+    raw_text = _read_yaml_nofollow(path)
     try:
         data = yaml.safe_load(raw_text)
     except yaml.YAMLError as exc:
@@ -283,10 +361,13 @@ def _safe_load_yaml(path: Path) -> dict[str, Any]:
 
 
 def _check_trusted_file_permissions(path: Path) -> None:
-    """On POSIX, refuse loading trusted config writable by group or others."""
     if sys.platform == "win32":
         return
-    st = path.stat()
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"Trusted config must be a regular file (not symlink): {path}")
+    if st.st_uid != os.getuid():
+        raise ConfigError(f"Trusted config {path} is not owned by current user")
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError(
             f"Refusing to load trusted config {path}: writable by group or others "
@@ -312,13 +393,8 @@ def load_and_merge_project_config(
     trusted: SymphonyConfig,
     workspace_root: Path,
 ) -> tuple[SymphonyConfig, ProjectConfig]:
-    """Load optional ``<workspace>/symphony.yaml`` (or ``.yml``) with strict trust checks.
-
-    Never allows overriding sensitive keys or ``judge_isolated`` roles (``crit`` / ``shield``).
-    Re-runs ``validate_heterogeneity()`` after applying safe overrides.
-    """
     candidates = [workspace_root / "symphony.yaml", workspace_root / "symphony.yml"]
-    proj_path = next((p for p in candidates if p.exists()), None)
+    proj_path = next((p for p in candidates if os.path.lexists(p)), None)
     if proj_path is None:
         return trusted, ProjectConfig()
 
@@ -337,9 +413,7 @@ def load_and_merge_project_config(
     merged_roles = dict(trusted.roles)
     for role_name, override in project.default_role_models.items():
         if role_name not in merged_roles:
-            raise ConfigError(
-                f"Project config references unknown role {role_name!r}"
-            )
+            raise ConfigError(f"Project config references unknown role {role_name!r}")
         target_role = merged_roles[role_name]
         if target_role.trust_zone == "judge_isolated":
             raise ConfigError(
@@ -361,7 +435,6 @@ def load_and_merge_project_config(
 
 
 def is_root_in_list(candidate: Path, roots: list[Path]) -> bool:
-    """True when resolved ``candidate`` is inside any resolved root in ``roots``."""
     resolved = candidate.resolve()
     return any(is_within(resolved, r.resolve()) for r in roots)
 
@@ -390,4 +463,5 @@ __all__ = [
     "is_root_in_list",
     "load_and_merge_project_config",
     "load_trusted_config",
+    "normalize_precedent_scope",
 ]

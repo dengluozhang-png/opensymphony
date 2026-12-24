@@ -66,9 +66,8 @@ class BudgetTracker:
         side_effect: SideEffect,
         max_calls_per_run: int,
     ) -> tuple[bool, str, BudgetReservation | None]:
-        """Atomically check and reserve budget before executing a tool."""
-        now = time.monotonic()
         async with self._lock:
+            now = time.monotonic()
             rc = self._runs.setdefault(run_id, _RunCounters())
             sw = self._sessions.setdefault(session_id, _SessionWindow())
             self._prune(sw, now)
@@ -76,7 +75,11 @@ class BudgetTracker:
             if rc.tool_calls >= self._cfg.run_budgets.max_tool_calls:
                 return False, "run max_tool_calls exceeded", None
             if rc.per_tool.get(tool_name, 0) >= max_calls_per_run:
-                return False, f"tool {tool_name!r} max_calls_per_run ({max_calls_per_run}) exceeded", None
+                return (
+                    False,
+                    f"tool {tool_name!r} max_calls_per_run ({max_calls_per_run}) exceeded",
+                    None,
+                )
 
             dq = sw.tool_timestamps.setdefault(tool_name, deque())
             if len(dq) >= self._cfg.max_same_tool_calls_per_window:
@@ -88,11 +91,9 @@ class BudgetTracker:
                 if len(sw.write_timestamps) >= self._cfg.session_budgets.max_write_ops_per_hour:
                     return False, "session max_write_ops_per_hour exceeded", None
 
-            if side_effect == "external_net":
-                if rc.external_calls >= self._cfg.run_budgets.max_external_calls:
-                    return False, "run max_external_calls exceeded", None
+            if side_effect == "external_net" and rc.external_calls >= self._cfg.run_budgets.max_external_calls:
+                return False, "run max_external_calls exceeded", None
 
-            # Reserve atomically.
             rc.tool_calls += 1
             rc.per_tool[tool_name] = rc.per_tool.get(tool_name, 0) + 1
             dq.append(now)
@@ -147,8 +148,8 @@ class BudgetTracker:
     async def record_tokens(self, *, run_id: str, session_id: str, tokens: int) -> tuple[bool, str]:
         if tokens <= 0:
             return True, "ok"
-        now = time.monotonic()
         async with self._lock:
+            now = time.monotonic()
             rc = self._runs.setdefault(run_id, _RunCounters())
             sw = self._sessions.setdefault(session_id, _SessionWindow())
             self._prune(sw, now)
@@ -160,6 +161,14 @@ class BudgetTracker:
             if session_total > self._cfg.session_budgets.max_tokens_per_hour:
                 return False, "session max_tokens_per_hour exceeded"
             return True, "ok"
+
+    async def cleanup_run(self, run_id: str) -> None:
+        async with self._lock:
+            self._runs.pop(run_id, None)
+
+    async def cleanup_session(self, session_id: str) -> None:
+        async with self._lock:
+            self._sessions.pop(session_id, None)
 
 
 __all__ = ["BudgetReservation", "BudgetTracker"]

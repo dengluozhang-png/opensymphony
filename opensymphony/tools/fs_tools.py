@@ -6,28 +6,39 @@ import asyncio
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from .base import BaseTool, ToolExecContext, ToolResult
 from .path_guard import PathGuardError, WorkspacePathGuard
 
 _MAX_FILES_SCANNED = 10_000
 _MAX_REGEX_LEN = 256
+# Reject obvious catastrophic nested quantifiers such as `(a+)+`, `(.*)*`, `(a{2,})+`.
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*{]")
+
+
+def _require_str_path(params: dict[str, Any], *, default_dot: bool = False) -> tuple[str | None, str]:
+    raw = params.get("path")
+    if raw is None and default_dot:
+        return ".", ""
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "path must be a non-empty string"
+    return raw, ""
 
 
 class FileReadTool(BaseTool):
     name = "file_read"
     description = "Read a regular text file inside the workspace."
-    parameters_schema = {
+    parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {"path": {"type": "string"}},
         "required": ["path"],
     }
 
     async def _run(self, params: dict[str, Any], ctx: ToolExecContext) -> ToolResult:
-        raw_path = str(params.get("path", ""))
-        if not raw_path:
-            return ToolResult(status="error", error="path is required")
+        raw_path, err = _require_str_path(params)
+        if raw_path is None:
+            return ToolResult(status="error", error=err)
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         try:
             data, rel_posix, digest = await asyncio.to_thread(guard.read_bytes, raw_path)
@@ -35,41 +46,51 @@ class FileReadTool(BaseTool):
             return ToolResult(status="guard_triggered", error=str(exc))
         except FileNotFoundError:
             return ToolResult(status="error", error=f"File not found: {raw_path}")
-        except Exception as exc:
+        except OSError as exc:
             return ToolResult(status="error", error=str(exc))
 
         text = data.decode("utf-8", errors="replace")
         raw_len = len(data)
-        if len(text.encode("utf-8")) > ctx.max_output_bytes:
-            text = text.encode("utf-8")[: ctx.max_output_bytes].decode("utf-8", errors="ignore")
+        encoded = text.encode("utf-8")
+        truncated = len(encoded) > ctx.max_output_bytes
+        if truncated:
+            text = encoded[: ctx.max_output_bytes].decode("utf-8", errors="ignore")
         return ToolResult(
             status="completed",
-            output={"path": rel_posix, "content": text, "size": raw_len, "sha256": digest},
-            metadata={"rel_path": rel_posix, "sha256": digest},
+            output={
+                "path": rel_posix,
+                "content": text,
+                "size": raw_len,
+                "sha256": digest,
+                "truncated": truncated,
+            },
+            metadata={"rel_path": rel_posix, "sha256": digest, "truncated": truncated},
         )
 
 
 class FileWriteTool(BaseTool):
     name = "file_write"
     description = "Atomically write text content to a file inside the workspace."
-    parameters_schema = {
+    parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
         "required": ["path", "content"],
     }
 
     async def _run(self, params: dict[str, Any], ctx: ToolExecContext) -> ToolResult:
-        raw_path = str(params.get("path", ""))
+        raw_path, err = _require_str_path(params)
+        if raw_path is None:
+            return ToolResult(status="error", error=err)
         content = params.get("content")
-        if not raw_path or not isinstance(content, str):
-            return ToolResult(status="error", error="path and string content are required")
+        if not isinstance(content, str):
+            return ToolResult(status="error", error="content must be a string")
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         data = content.encode("utf-8")
         try:
             rel_posix, digest = await asyncio.to_thread(guard.atomic_write_bytes, raw_path, data)
         except PathGuardError as exc:
             return ToolResult(status="guard_triggered", error=str(exc))
-        except Exception as exc:
+        except OSError as exc:
             return ToolResult(status="error", error=str(exc))
         return ToolResult(
             status="completed",
@@ -80,8 +101,8 @@ class FileWriteTool(BaseTool):
 
 class FileEditTool(BaseTool):
     name = "file_edit"
-    description = "Replace exact text once inside an existing workspace file."
-    parameters_schema = {
+    description = "Replace exact text once inside an existing UTF-8 workspace file."
+    parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {
             "path": {"type": "string"},
@@ -92,24 +113,37 @@ class FileEditTool(BaseTool):
     }
 
     async def _run(self, params: dict[str, Any], ctx: ToolExecContext) -> ToolResult:
-        raw_path = str(params.get("path", ""))
+        raw_path, err = _require_str_path(params)
+        if raw_path is None:
+            return ToolResult(status="error", error=err)
         old_text = params.get("old_text")
         new_text = params.get("new_text")
-        if not raw_path or not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
-            return ToolResult(status="error", error="path, non-empty old_text, and new_text are required")
+        if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
+            return ToolResult(status="error", error="non-empty old_text and new_text strings are required")
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         try:
-            data, rel_posix, _ = await asyncio.to_thread(guard.read_bytes, raw_path)
-            content = data.decode("utf-8", errors="replace")
+            data, rel_posix, pre_sha = await asyncio.to_thread(guard.read_bytes, raw_path)
+            try:
+                content = data.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                return ToolResult(
+                    status="error", error=f"Refusing to edit non-UTF-8 file {rel_posix!r}: {exc}"
+                )
             if old_text not in content:
                 return ToolResult(status="error", error="old_text not found in file")
+            current_sha = await asyncio.to_thread(guard.file_sha256, rel_posix)
+            if current_sha != pre_sha:
+                return ToolResult(
+                    status="guard_triggered",
+                    error=f"File changed concurrently during edit: {rel_posix!r}",
+                )
             updated = content.replace(old_text, new_text, 1).encode("utf-8")
             rel_posix, digest = await asyncio.to_thread(guard.atomic_write_bytes, rel_posix, updated)
         except PathGuardError as exc:
             return ToolResult(status="guard_triggered", error=str(exc))
         except FileNotFoundError:
             return ToolResult(status="error", error=f"File not found: {raw_path}")
-        except Exception as exc:
+        except OSError as exc:
             return ToolResult(status="error", error=str(exc))
         return ToolResult(
             status="completed",
@@ -121,16 +155,16 @@ class FileEditTool(BaseTool):
 class FileDeleteTool(BaseTool):
     name = "file_delete"
     description = "Delete a regular file inside the workspace (P0)."
-    parameters_schema = {
+    parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {"path": {"type": "string"}},
         "required": ["path"],
     }
 
     async def _run(self, params: dict[str, Any], ctx: ToolExecContext) -> ToolResult:
-        raw_path = str(params.get("path", ""))
-        if not raw_path:
-            return ToolResult(status="error", error="path is required")
+        raw_path, err = _require_str_path(params)
+        if raw_path is None:
+            return ToolResult(status="error", error=err)
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         try:
             rel_posix = await asyncio.to_thread(guard.delete_file, raw_path)
@@ -138,7 +172,7 @@ class FileDeleteTool(BaseTool):
             return ToolResult(status="guard_triggered", error=str(exc))
         except FileNotFoundError:
             return ToolResult(status="error", error=f"File not found: {raw_path}")
-        except Exception as exc:
+        except OSError as exc:
             return ToolResult(status="error", error=str(exc))
         return ToolResult(
             status="completed",
@@ -150,14 +184,16 @@ class FileDeleteTool(BaseTool):
 class ListDirTool(BaseTool):
     name = "list_dir"
     description = "List non-sensitive entries in a workspace directory."
-    parameters_schema = {
+    parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {"path": {"type": "string"}},
         "required": ["path"],
     }
 
     async def _run(self, params: dict[str, Any], ctx: ToolExecContext) -> ToolResult:
-        raw_path = str(params.get("path", "."))
+        raw_path, err = _require_str_path(params, default_dot=True)
+        if raw_path is None:
+            return ToolResult(status="error", error=err)
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         try:
             target, rel_posix = guard.check_path(raw_path, allow_root=True)
@@ -166,36 +202,42 @@ class ListDirTool(BaseTool):
         if not target.exists() or not target.is_dir():
             return ToolResult(status="error", error=f"Directory not found: {raw_path}")
 
-        def _scan() -> list[dict[str, Any]]:
+        def _scan() -> tuple[list[dict[str, Any]], bool]:
             entries: list[dict[str, Any]] = []
-            for item in sorted(target.iterdir()):
-                if ctx.cancel_event.is_set():
-                    break
-                entry_rel = guard.check_entry(item)
-                if entry_rel is None:
-                    continue
-                entries.append(
-                    {
-                        "name": item.name,
-                        "path": entry_rel,
-                        "type": "dir" if item.is_dir() else "file",
-                    }
-                )
-                if len(entries) >= 200:
-                    break
-            return entries
+            truncated = False
+            with os.scandir(target) as it:
+                for de in it:
+                    if ctx.cancel_event.is_set():
+                        truncated = True
+                        break
+                    item = Path(de.path)
+                    entry_rel = guard.check_entry(item)
+                    if entry_rel is None:
+                        continue
+                    entries.append(
+                        {
+                            "name": de.name,
+                            "path": entry_rel,
+                            "type": "dir" if de.is_dir(follow_symlinks=False) else "file",
+                        }
+                    )
+                    if len(entries) >= 200:
+                        truncated = True
+                        break
+            entries.sort(key=lambda e: e["name"])
+            return entries, truncated
 
-        entries = await asyncio.to_thread(_scan)
+        entries, truncated = await asyncio.to_thread(_scan)
         return ToolResult(
             status="completed",
-            output={"path": rel_posix, "entries": entries, "count": len(entries)},
+            output={"path": rel_posix, "entries": entries, "count": len(entries), "truncated": truncated},
         )
 
 
 class SearchCorpusTool(BaseTool):
     name = "search_corpus"
     description = "Search text across non-sensitive regular workspace files."
-    parameters_schema = {
+    parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {
             "path": {"type": "string"},
@@ -207,14 +249,28 @@ class SearchCorpusTool(BaseTool):
     }
 
     async def _run(self, params: dict[str, Any], ctx: ToolExecContext) -> ToolResult:
-        raw_path = str(params.get("path", "."))
-        pattern = str(params.get("pattern", ""))
+        raw_path, err = _require_str_path(params, default_dot=True)
+        if raw_path is None:
+            return ToolResult(status="error", error=err)
+        pattern = params.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            return ToolResult(status="error", error="pattern must be a non-empty string")
         use_regex = bool(params.get("regex", False))
-        max_results = min(max(1, int(params.get("max_results", 50))), 200)
-        if not pattern:
-            return ToolResult(status="error", error="pattern is required")
-        if use_regex and len(pattern) > _MAX_REGEX_LEN:
-            return ToolResult(status="error", error=f"Regex pattern exceeds max length ({_MAX_REGEX_LEN})")
+        raw_max = params.get("max_results", 50)
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int):
+            return ToolResult(status="error", error="max_results must be an integer")
+        max_results = min(max(1, raw_max), 200)
+
+        if use_regex:
+            if len(pattern) > _MAX_REGEX_LEN:
+                return ToolResult(
+                    status="error", error=f"Regex pattern exceeds max length ({_MAX_REGEX_LEN})"
+                )
+            if _NESTED_QUANTIFIER_RE.search(pattern):
+                return ToolResult(
+                    status="guard_triggered",
+                    error="Regex pattern rejected: nested quantifiers risk ReDoS",
+                )
 
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         try:
@@ -230,7 +286,9 @@ class SearchCorpusTool(BaseTool):
                 return ToolResult(status="error", error=f"Invalid regex: {exc}")
         else:
             needle = pattern.lower()
-            match_fn = lambda line: needle in line.lower()  # noqa: E731
+
+            def match_fn(line: str) -> Any:
+                return needle in line.lower()
 
         def _search() -> tuple[list[dict[str, Any]], int, bool, list[str]]:
             matches: list[dict[str, Any]] = []
@@ -241,7 +299,6 @@ class SearchCorpusTool(BaseTool):
                 if ctx.cancel_event.is_set():
                     truncated = True
                     break
-                # Prune denied or symlinked directories before descending.
                 dirnames[:] = sorted(
                     d for d in dirnames if guard.check_entry(Path(dirpath) / d) is not None
                 )
@@ -264,6 +321,9 @@ class SearchCorpusTool(BaseTool):
                     text = data.decode("utf-8", errors="replace")
                     file_hit = False
                     for idx, line in enumerate(text.splitlines(), 1):
+                        if ctx.cancel_event.is_set():
+                            truncated = True
+                            break
                         if match_fn(line):
                             matches.append({"path": rel_posix, "line": idx, "text": line[:400]})
                             file_hit = True

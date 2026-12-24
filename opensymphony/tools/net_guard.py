@@ -1,17 +1,4 @@
-"""Hardened async SSRF guard with DNS IP pinning and dual decompression limits.
-
-Protections:
-- ``trust_env=False`` disables proxy environment variables and ``~/.netrc`` reads.
-- Single DNS resolution per hop + public-unicast allowlist + connection-layer IP
-  pinning (via custom ``httpcore.AsyncNetworkBackend``) preserving original ``Host``
-  header and TLS SNI / certificate verification.
-- Recursively unwraps ``ipv4_mapped``, ``sixtofour``, and ``teredo`` addresses and
-  explicitly blocks CGNAT/Alibaba metadata (``100.64.0.0/10``), ``0.0.0.0/8``,
-  ``198.18.0.0/15``, NAT64 (``64:ff9b::/96``, ``64:ff9b:1::/48``), and ``fec0::/10``.
-- Allows only ``http``/``https`` on ports ``{80, 443}`` and refuses URL userinfo.
-- Manual redirects (max 5 hops, shared total deadline, strips auth/cookie headers).
-- Dual byte caps on BOTH wire bytes and decompressed bytes (default 2 MiB each).
-"""
+"""Hardened async SSRF guard with DNS IP pinning and dual decompression limits."""
 
 from __future__ import annotations
 
@@ -22,6 +9,7 @@ import ssl
 import time
 import typing
 import zlib
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
@@ -37,7 +25,7 @@ MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024
 DEFAULT_TOTAL_TIMEOUT_S = 15.0
 
-_SENSITIVE_REDIRECT_HEADERS = ("authorization", "cookie", "proxy-authorization")
+_SAFE_CROSS_ORIGIN_HEADERS = frozenset({"accept", "accept-encoding", "accept-language", "user-agent"})
 
 _EXTRA_BLOCKED_NETS = (
     ipaddress.ip_network("100.64.0.0/10"),   # CGNAT / Alibaba Cloud metadata
@@ -53,8 +41,13 @@ class SSRFBlockedError(SecurityError):
     """Raised when an outbound request violates AsyncNetGuard rules."""
 
 
-def _unwrap_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """Return ``ip`` plus any embedded IPv4 address unwrapped recursively."""
+class RedirectBlockedByPolicyError(SSRFBlockedError):
+    """Raised when a redirect target is rejected by caller policy (e.g. exact-URL guard)."""
+
+
+def _unwrap_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
@@ -67,7 +60,6 @@ def _unwrap_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> list[ipaddr
 
 
 def validate_ip_is_public_unicast(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Validate that ``raw_ip`` (and any embedded IPv4) is strictly public unicast."""
     try:
         ip = ipaddress.ip_address(raw_ip)
     except ValueError as exc:
@@ -90,7 +82,6 @@ def validate_ip_is_public_unicast(raw_ip: str) -> ipaddress.IPv4Address | ipaddr
 
 
 def validate_url(url: str) -> tuple[str, str, int]:
-    """Validate scheme, host, absence of userinfo, and allowed port."""
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
@@ -107,12 +98,13 @@ def validate_url(url: str) -> tuple[str, str, int]:
     if port is None:
         port = 443 if scheme == "https" else 80
     if port not in ALLOWED_PORTS:
-        raise SSRFBlockedError(f"Refusing non-standard port {port} (allowed: {sorted(ALLOWED_PORTS)})")
+        raise SSRFBlockedError(
+            f"Refusing non-standard port {port} (allowed: {sorted(ALLOWED_PORTS)})"
+        )
     return scheme, host, port
 
 
 async def resolve_and_validate_host(host: str, port: int) -> list[str]:
-    """Resolve ``host`` once and reject if ANY returned IP is non-public unicast."""
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
@@ -131,7 +123,6 @@ async def resolve_and_validate_host(host: str, port: int) -> list[str]:
     seen: set[str] = set()
     for info in infos:
         addr = info[4][0]
-        # Strip IPv6 zone ID if present (always reject link-local anyway).
         if "%" in addr:
             raise SSRFBlockedError(f"Blocked zoned IP address: {addr}")
         validate_ip_is_public_unicast(addr)
@@ -144,8 +135,6 @@ async def resolve_and_validate_host(host: str, port: int) -> list[str]:
 
 
 class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
-    """Connects strictly to a pre-validated pinned IP instead of re-resolving DNS."""
-
     def __init__(self, pinned_ip: str, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
         self._pinned_ip = pinned_ip
         self._inner = inner or httpcore.AnyIOBackend()
@@ -158,7 +147,6 @@ class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: typing.Iterable[typing.Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        # Override host with the pinned IP so no second DNS lookup can occur.
         return await self._inner.connect_tcp(
             self._pinned_ip,
             port,
@@ -180,8 +168,6 @@ class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
 
 
 class _PinnedPoolTransport(httpx.AsyncBaseTransport):
-    """Thin httpx transport wrapping an httpcore pool bound to a pinned IP."""
-
     def __init__(self, pinned_ip: str, verify: bool | ssl.SSLContext = True) -> None:
         ssl_ctx: ssl.SSLContext | None
         if isinstance(verify, ssl.SSLContext):
@@ -243,14 +229,37 @@ class FetchResult:
     redirects: tuple[str, ...] = ()
 
 
-def _make_decompressor(content_encoding: str) -> zlib._Decompress | None:
+def _decompress_chunk(
+    raw_chunk: bytes,
+    encoding: str,
+    decompressor: zlib._Decompress | None,
+    max_remaining: int,
+) -> tuple[bytes, zlib._Decompress | None]:
+    if decompressor is None:
+        return raw_chunk, None
+    try:
+        inflated = decompressor.decompress(raw_chunk, max_length=max_remaining)
+        return inflated, decompressor
+    except zlib.error as exc:
+        if encoding == "deflate":
+            # RFC 9110 uses zlib-wrapped deflate; fall back once to raw deflate for legacy servers.
+            raw_dec = zlib.decompressobj(-zlib.MAX_WBITS)
+            try:
+                inflated = raw_dec.decompress(raw_chunk, max_length=max_remaining)
+                return inflated, raw_dec
+            except zlib.error as exc2:
+                raise SSRFBlockedError(f"Invalid deflate stream: {exc2}") from exc2
+        raise SSRFBlockedError(f"Invalid {encoding} stream: {exc}") from exc
+
+
+def _make_decompressor(content_encoding: str) -> tuple[str, zlib._Decompress | None]:
     enc = content_encoding.strip().lower()
     if enc in ("", "identity"):
-        return None
+        return "identity", None
     if enc == "gzip":
-        return zlib.decompressobj(16 + zlib.MAX_WBITS)
+        return "gzip", zlib.decompressobj(16 + zlib.MAX_WBITS)
     if enc == "deflate":
-        return zlib.decompressobj(-zlib.MAX_WBITS)
+        return "deflate", zlib.decompressobj(zlib.MAX_WBITS)
     raise SSRFBlockedError(f"Unsupported Content-Encoding: {enc!r}")
 
 
@@ -264,17 +273,25 @@ class AsyncNetGuard:
         max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
         max_redirects: int = MAX_REDIRECTS,
         total_timeout_s: float = DEFAULT_TOTAL_TIMEOUT_S,
-        resolver: typing.Callable[[str, int], typing.Awaitable[list[str]]] | None = None,
-        transport_factory: typing.Callable[[str], httpx.AsyncBaseTransport] | None = None,
+        resolver: Callable[[str, int], Awaitable[list[str]]] | None = None,
+        transport_factory: Callable[[str], httpx.AsyncBaseTransport] | None = None,
     ) -> None:
         self.max_wire_bytes = max_wire_bytes
         self.max_decompressed_bytes = max_decompressed_bytes
         self.max_redirects = max_redirects
         self.total_timeout_s = total_timeout_s
         self._resolver = resolver or resolve_and_validate_host
-        self._transport_factory = transport_factory or (lambda ip: _PinnedPoolTransport(ip, verify=True))
+        self._transport_factory = transport_factory or (
+            lambda ip: _PinnedPoolTransport(ip, verify=True)
+        )
 
-    async def fetch(self, url: str, *, headers: dict[str, str] | None = None) -> FetchResult:
+    async def fetch(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        redirect_validator: Callable[[str], None] | None = None,
+    ) -> FetchResult:
         deadline = time.monotonic() + self.total_timeout_s
         current_url = url
         req_headers = dict(headers or {})
@@ -286,99 +303,120 @@ class AsyncNetGuard:
             if remaining <= 0:
                 raise SSRFBlockedError("Fetch exceeded total timeout budget")
 
-            _scheme, host, port = validate_url(current_url)
-            pinned_ips = await self._resolver(host, port)
-            # Re-verify every IP returned by resolver (even if custom test resolver injected).
+            scheme, host, port = validate_url(current_url)
+            try:
+                pinned_ips = await asyncio.wait_for(self._resolver(host, port), timeout=remaining)
+            except TimeoutError as exc:
+                raise SSRFBlockedError("DNS resolution exceeded timeout budget") from exc
             for ip in pinned_ips:
                 validate_ip_is_public_unicast(ip)
             pinned_ip = pinned_ips[0]
 
             transport = self._transport_factory(pinned_ip)
             timeout = httpx.Timeout(remaining, connect=min(remaining, 10.0))
-            async with httpx.AsyncClient(
-                transport=transport,
-                trust_env=False,
-                follow_redirects=False,
-                verify=True,
-                timeout=timeout,
-            ) as client:
-                async with client.stream("GET", current_url, headers=req_headers) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("location")
-                        if not loc:
-                            raise SSRFBlockedError(f"Redirect {resp.status_code} missing Location header")
-                        if hop >= self.max_redirects:
-                            raise SSRFBlockedError(f"Exceeded max redirects ({self.max_redirects})")
-                        next_url = urljoin(current_url, loc)
-                        # Validate target BEFORE next hop and strip sensitive headers.
-                        validate_url(next_url)
+            async with (
+                httpx.AsyncClient(
+                    transport=transport,
+                    trust_env=False,
+                    follow_redirects=False,
+                    verify=True,
+                    timeout=timeout,
+                ) as client,
+                client.stream("GET", current_url, headers=req_headers) as resp,
+            ):
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        raise SSRFBlockedError(f"Redirect {resp.status_code} missing Location header")
+                    if hop >= self.max_redirects:
+                        raise SSRFBlockedError(f"Exceeded max redirects ({self.max_redirects})")
+                    next_url = urljoin(current_url, loc)
+                    next_scheme, next_host, next_port = validate_url(next_url)
+                    if scheme == "https" and next_scheme == "http":
+                        raise SSRFBlockedError(
+                            f"Refusing HTTPS->HTTP downgrade redirect: {next_url!r}"
+                        )
+                    if redirect_validator is not None:
+                        redirect_validator(next_url)
+
+                    # On cross-origin redirects, keep only non-sensitive allowlisted headers.
+                    if (next_scheme, next_host.lower(), next_port) != (scheme, host.lower(), port):
                         req_headers = {
                             k: v
                             for k, v in req_headers.items()
-                            if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                            if k.lower() in _SAFE_CROSS_ORIGIN_HEADERS
                         }
-                        redirect_chain.append(current_url)
-                        current_url = next_url
-                        continue
+                    redirect_chain.append(current_url)
+                    current_url = next_url
+                    continue
 
-                    encoding = resp.headers.get("content-encoding", "")
-                    decompressor = _make_decompressor(encoding)
-                    wire_total = 0
-                    dec_total = 0
-                    out_chunks: list[bytes] = []
+                encoding, decompressor = _make_decompressor(resp.headers.get("content-encoding", ""))
+                wire_total = 0
+                dec_total = 0
+                out_chunks: list[bytes] = []
 
-                    # Stream raw wire bytes so httpx cannot silently inflate a gzip bomb.
-                    raw_iter: typing.AsyncIterator[bytes]
-                    if resp.is_stream_consumed:
-                        async def _single_chunk(data: bytes) -> typing.AsyncIterator[bytes]:
-                            if data:
-                                yield data
-                        raw_iter = _single_chunk(resp.content)
-                    else:
-                        raw_iter = resp.aiter_raw()
-
-                    async for raw_chunk in raw_iter:
-                        if time.monotonic() > deadline:
-                            raise SSRFBlockedError("Fetch exceeded total timeout budget")
-                        wire_total += len(raw_chunk)
-                        if wire_total > self.max_wire_bytes:
-                            raise SSRFBlockedError(
-                                f"Response wire size exceeded limit ({self.max_wire_bytes} bytes)"
-                            )
-                        if decompressor is not None:
-                            remaining_dec = self.max_decompressed_bytes - dec_total + 1
-                            inflated = decompressor.decompress(raw_chunk, max_length=remaining_dec)
-                            dec_total += len(inflated)
-                            if dec_total > self.max_decompressed_bytes or decompressor.unconsumed_tail:
-                                raise SSRFBlockedError(
-                                    f"Decompressed response exceeded limit ({self.max_decompressed_bytes} bytes)"
-                                )
-                            out_chunks.append(inflated)
-                        else:
-                            dec_total += len(raw_chunk)
-                            if dec_total > self.max_decompressed_bytes:
-                                raise SSRFBlockedError(
-                                    f"Response size exceeded limit ({self.max_decompressed_bytes} bytes)"
-                                )
-                            out_chunks.append(raw_chunk)
-
-                    if decompressor is not None:
-                        tail = decompressor.flush()
-                        dec_total += len(tail)
-                        if dec_total > self.max_decompressed_bytes:
-                            raise SSRFBlockedError(
-                                f"Decompressed response exceeded limit ({self.max_decompressed_bytes} bytes)"
-                            )
-                        if tail:
-                            out_chunks.append(tail)
-
+                if resp.is_stream_consumed:
+                    if encoding != "identity":
+                        raise SSRFBlockedError(
+                            "Refusing pre-consumed encoded response stream (cannot bound decompression)"
+                        )
+                    body_bytes = resp.content
+                    if len(body_bytes) > self.max_decompressed_bytes:
+                        raise SSRFBlockedError(
+                            f"Response size exceeded limit ({self.max_decompressed_bytes} bytes)"
+                        )
                     return FetchResult(
                         url=current_url,
                         status_code=resp.status_code,
                         content_type=resp.headers.get("content-type", ""),
-                        body=b"".join(out_chunks),
+                        body=body_bytes,
                         redirects=tuple(redirect_chain),
                     )
+
+                async for raw_chunk in resp.aiter_raw():
+                    if time.monotonic() > deadline:
+                        raise SSRFBlockedError("Fetch exceeded total timeout budget")
+                    wire_total += len(raw_chunk)
+                    if wire_total > self.max_wire_bytes:
+                        raise SSRFBlockedError(
+                            f"Response wire size exceeded limit ({self.max_wire_bytes} bytes)"
+                        )
+                    if decompressor is not None:
+                        remaining_dec = self.max_decompressed_bytes - dec_total + 1
+                        inflated, decompressor = _decompress_chunk(
+                            raw_chunk, encoding, decompressor, remaining_dec
+                        )
+                        dec_total += len(inflated)
+                        if dec_total > self.max_decompressed_bytes or decompressor.unconsumed_tail:
+                            raise SSRFBlockedError(
+                                f"Decompressed response exceeded limit ({self.max_decompressed_bytes} bytes)"
+                            )
+                        out_chunks.append(inflated)
+                    else:
+                        dec_total += len(raw_chunk)
+                        if dec_total > self.max_decompressed_bytes:
+                            raise SSRFBlockedError(
+                                f"Response size exceeded limit ({self.max_decompressed_bytes} bytes)"
+                            )
+                        out_chunks.append(raw_chunk)
+
+                if decompressor is not None:
+                    tail = decompressor.flush()
+                    dec_total += len(tail)
+                    if dec_total > self.max_decompressed_bytes:
+                        raise SSRFBlockedError(
+                            f"Decompressed response exceeded limit ({self.max_decompressed_bytes} bytes)"
+                        )
+                    if tail:
+                        out_chunks.append(tail)
+
+                return FetchResult(
+                    url=current_url,
+                    status_code=resp.status_code,
+                    content_type=resp.headers.get("content-type", ""),
+                    body=b"".join(out_chunks),
+                    redirects=tuple(redirect_chain),
+                )
 
         raise SSRFBlockedError("Too many redirects")
 
@@ -388,6 +426,7 @@ __all__ = [
     "ALLOWED_SCHEMES",
     "AsyncNetGuard",
     "FetchResult",
+    "RedirectBlockedByPolicyError",
     "SSRFBlockedError",
     "resolve_and_validate_host",
     "validate_ip_is_public_unicast",

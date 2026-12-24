@@ -260,7 +260,8 @@ def test_redaction_scrubs_split_chunks_and_preserves_valid_json():
     dumped = json.dumps(sanitized)
     parsed = json.loads(dumped)
     assert secret not in dumped
-    assert parsed["msg"].endswith("[truncated]")
+    assert parsed.get("truncated") is True
+    assert len(parsed["msg"].encode("utf-8")) <= 100
 
 
 async def test_storage_0600_perms_and_crash_reconciliation(tmp_path: Path):
@@ -318,18 +319,37 @@ def test_no_direct_tool_execute_bypass_ast():
         (pkg_root / "governance" / "gate.py").resolve(),
         (pkg_root / "runtime" / "scout_worker.py").resolve(),
     }
+    allowed_secret_refs = {
+        (pkg_root / "tools" / "base.py").resolve(),
+    }
     violations: list[str] = []
     for py_file in pkg_root.rglob("*.py"):
-        if py_file.resolve() in allowed_callers:
-            continue
+        resolved = py_file.resolve()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr in ("_execute", "_mint_capability_token"):
-                    violations.append(f"{py_file}:{node.lineno}")
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "_mint_capability_token":
-                    violations.append(f"{py_file}:{node.lineno}")
+            if resolved not in allowed_callers:
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("_execute", "_mint_capability_token", "_run")
+                    and not (
+                        node.func.attr == "_run"
+                        and resolved == (pkg_root / "tools" / "base.py").resolve()
+                    )
+                ):
+                    violations.append(f"{py_file}:{node.lineno}:{node.func.attr}")
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "_mint_capability_token"
+                ):
+                    violations.append(f"{py_file}:{node.lineno}:_mint_capability_token")
+            if (
+                resolved not in allowed_secret_refs
+                and isinstance(node, ast.Name)
+                and node.id == "_CAPABILITY_SECRET"
+            ):
+                violations.append(f"{py_file}:{node.lineno}:_CAPABILITY_SECRET")
     assert violations == [], f"Unauthorized capability token/tool execution: {violations}"
 
 
@@ -563,7 +583,7 @@ async def test_exact_url_lethal_trifecta_blocks_same_origin_exfil(tmp_path: Path
         resolver=lambda h, p: _const_ip(["93.184.216.34"]),
         transport_factory=lambda ip: httpx.MockTransport(lambda r: httpx.Response(200, content=b"ok")),
     )
-    ws, _state, storage, gate, approvals, _taint, run_state, sid, rid, wid = await _make_gate_env(
+    ws, _state, storage, gate, approvals, _taint, run_state, sid, rid, _wid = await _make_gate_env(
         tmp_path, workspace_trust="trusted", mode="build", net_guard=fake_net
     )
     run_state.privileged_data_accessed = True
@@ -623,7 +643,7 @@ async def test_tainted_p0_requires_shield_approve_and_blocks_double_decide(tmp_p
     async def blocking_shield(aid: str, digest: str, params: dict):
         return "block", [{"severity": "critical", "message": "suspicious delete"}]
 
-    ws, _state, storage, gate, approvals, _taint, run_state, sid, rid, wid = await _make_gate_env(
+    ws, _state, storage, gate, _approvals, _taint, run_state, sid, rid, wid = await _make_gate_env(
         tmp_path, shield_reviewer=blocking_shield
     )
     target = ws / "app.py"

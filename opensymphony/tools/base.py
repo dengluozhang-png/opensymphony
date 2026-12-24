@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from ..models import SecurityError
 
@@ -17,7 +18,7 @@ _CAPABILITY_SECRET = object()
 class _GateCapabilityToken:
     """Opaque runtime token minted exclusively by ExecutionGate or scout_worker."""
 
-    __slots__ = ("_secret", "tool_name", "run_id", "worker_id")
+    __slots__ = ("_secret", "run_id", "tool_name", "worker_id")
 
     def __init__(self, *, _secret: object, tool_name: str, run_id: str, worker_id: str) -> None:
         if _secret is not _CAPABILITY_SECRET:
@@ -57,6 +58,7 @@ class ToolExecContext:
     workspace_root: Path
     path_guard: Any | None = None
     net_guard: Any | None = None
+    redirect_validator: Callable[[str], None] | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     max_output_bytes: int = 65536
 
@@ -76,15 +78,15 @@ class ToolResult:
 
 
 class BaseTool:
-    """Abstract base class for all M1 tools.
-
-    Subclasses implement ``_run()``; callers must go through ``_execute()``
-    with a valid ``_GateCapabilityToken`` minted by ``ExecutionGate``.
-    """
+    """Abstract base class for all M1 tools."""
 
     name: str = ""
     description: str = ""
-    parameters_schema: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
+    parameters_schema: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    }
 
     async def _execute(
         self,

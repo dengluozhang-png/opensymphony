@@ -1,4 +1,4 @@
-"""Atomic CAS Approval FSM with action_digest, effective_risk, and strict run_scope."""
+"""Atomic CAS Approval FSM with pre-registered waiters, expiry guards, and strict run_scope."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import posixpath
 import sqlite3
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from ..models import (
     sha256_text,
 )
 from ..storage.db import StorageEngine
+from .manifest import ToolRegistry
 
 
 class ApprovalError(Exception):
@@ -54,11 +56,6 @@ def compute_action_digest(
 
 
 def validate_scope_paths(scope_paths: list[str] | None) -> list[str]:
-    """Strictly validate explicit relative paths/subdirectories for ``allow_for_run_scope``.
-
-    Rejects empty lists, empty strings, ``.``, ``./``, ``..``, absolute paths,
-    and any wildcard characters (``*``, ``?``).
-    """
     if not scope_paths:
         raise ApprovalError("allow_for_run_scope requires non-empty explicit scope_paths", 400)
     normalized: list[str] = []
@@ -90,9 +87,8 @@ def path_matches_scope(rel_posix: str, scope_keys: list[str]) -> bool:
         if scope.endswith("/"):
             if rel_key.startswith(scope):
                 return True
-        else:
-            if rel_key == scope:
-                return True
+        elif rel_key == scope:
+            return True
     return False
 
 
@@ -105,18 +101,35 @@ class ApprovalResolution:
     decided_by: str = ""
 
 
-class ApprovalManager:
-    """SQLite-backed atomic CAS Approval FSM with in-process coroutine waiters."""
+EscalateCallback = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
-    def __init__(self, storage: StorageEngine, ttl_seconds: int = 300) -> None:
+
+class ApprovalManager:
+    """SQLite-backed atomic CAS Approval FSM with deadlock-free waiter registration."""
+
+    def __init__(
+        self,
+        storage: StorageEngine,
+        ttl_seconds: int = 300,
+        *,
+        registry: ToolRegistry | None = None,
+        on_escalate: EscalateCallback | None = None,
+    ) -> None:
         self.storage = storage
         self.ttl_seconds = ttl_seconds
+        self._registry = registry
+        self._on_escalate = on_escalate
         self._waiters: dict[str, asyncio.Future[ApprovalResolution]] = {}
         self._lock = asyncio.Lock()
-        self._run_scopes: dict[str, list[str]] = {}  # run_id -> validated normalized scope keys
+        self._run_scopes: dict[str, list[str]] = {}
+
+    def set_registry(self, registry: ToolRegistry) -> None:
+        self._registry = registry
+
+    def set_on_escalate(self, cb: EscalateCallback | None) -> None:
+        self._on_escalate = cb
 
     async def revoke_run_scopes(self, run_id: str) -> None:
-        """Immediately revoke all ``allow_for_run_scope`` grants on ``build -> plan`` downgrade."""
         async with self._lock:
             self._run_scopes.pop(run_id, None)
 
@@ -147,7 +160,15 @@ class ApprovalManager:
         sanitized_diff = self.storage.sanitize_text(diff_preview)
         taints_json = json.dumps(sorted(taint_ids))
 
-        def _insert(conn: sqlite3.Connection) -> None:
+        # Register waiter BEFORE committing to DB so concurrent decide()/cancel() can never race past it.
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[ApprovalResolution] = loop.create_future()
+        async with self._lock:
+            self._waiters[approval_id] = fut
+
+        collected: list = []
+
+        def _insert_tx(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO approvals "
                 "(id, run_id, worker_id, tool_name, action_digest, base_file_sha256, risk_level, "
@@ -171,35 +192,62 @@ class ApprovalManager:
                 ),
             )
             conn.execute("UPDATE workers SET status='waiting_approval' WHERE id=?", (worker_id,))
-
-        await self.storage.write_tx(_insert)
-        await self.storage.emit_events(
-            [
-                (
-                    run_id,
-                    worker_id,
-                    "approval.required",
-                    {
-                        "approval_id": approval_id,
-                        "tool_name": tool_name,
-                        "action_digest": action_digest,
-                        "risk_level": effective_risk,
-                        "tainted": bool(taint_ids),
-                        "taint_ids": sorted(taint_ids),
-                        "diff_preview": sanitized_diff,
-                        "require_shield_approve": require_shield_approve,
-                        "status": status,
-                        "expires_at": expires_at,
-                    },
+            collected.extend(
+                self.storage._insert_events_in_tx(
+                    conn,
+                    [
+                        (
+                            run_id,
+                            worker_id,
+                            "approval.required",
+                            {
+                                "approval_id": approval_id,
+                                "tool_name": tool_name,
+                                "action_digest": action_digest,
+                                "risk_level": effective_risk,
+                                "tainted": bool(taint_ids),
+                                "taint_ids": sorted(taint_ids),
+                                "diff_preview": sanitized_diff,
+                                "require_shield_approve": require_shield_approve,
+                                "status": status,
+                                "expires_at": expires_at,
+                            },
+                        )
+                    ],
+                    now=now,
                 )
-            ]
-        )
+            )
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[ApprovalResolution] = loop.create_future()
-        async with self._lock:
-            self._waiters[approval_id] = fut
+        try:
+            await self.storage.write_tx(_insert_tx, event_collector=collected)
+        except Exception:
+            async with self._lock:
+                self._waiters.pop(approval_id, None)
+            raise
+
         return approval_id, status, fut
+
+    async def expire_approval(self, approval_id: str) -> None:
+        now = time.time()
+
+        def _exp(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT worker_id FROM approvals WHERE id=?", (approval_id,)
+            ).fetchone()
+            cur = conn.execute(
+                "UPDATE approvals SET status='expired', decided_at=? "
+                "WHERE id=? AND status IN ('pending', 'shield_running', 'shield_reviewed')",
+                (now, approval_id),
+            )
+            if cur.rowcount == 1 and row:
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
+                )
+            return cur.rowcount == 1
+
+        await self.storage.write_tx(_exp)
+        await self._resolve_waiter(ApprovalResolution(approval_id=approval_id, status="expired"))
 
     async def record_shield_result(
         self,
@@ -209,14 +257,16 @@ class ApprovalManager:
         verdict: Literal["approve", "block"],
         findings: list[dict[str, Any]],
     ) -> ApprovalStatus:
-        """Complete a ``shield_running`` review, extending TTL on ``shield_reviewed``."""
+        """Complete a ``shield_running`` review, refusing to revive expired approvals."""
         now = time.time()
         new_expires = now + self.ttl_seconds
         findings_json = self.storage.sanitize_json(findings)
+        collected: list = []
 
         def _update(conn: sqlite3.Connection) -> tuple[str, str, ApprovalStatus]:
             row = conn.execute(
-                "SELECT run_id, worker_id, status, require_shield_approve FROM approvals WHERE id=?",
+                "SELECT run_id, worker_id, status, require_shield_approve, expires_at "
+                "FROM approvals WHERE id=?",
                 (approval_id,),
             ).fetchone()
             if not row:
@@ -226,49 +276,71 @@ class ApprovalManager:
                     f"Approval {approval_id!r} is in status {row['status']!r}, expected 'shield_running'",
                     409,
                 )
+            if row["expires_at"] <= now:
+                conn.execute(
+                    "UPDATE approvals SET status='expired', decided_at=? "
+                    "WHERE id=? AND status='shield_running'",
+                    (now, approval_id),
+                )
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
+                )
+                return row["run_id"], row["worker_id"], "expired"
+
             require_approve = bool(row["require_shield_approve"])
             if require_approve and verdict != "approve":
                 next_status: ApprovalStatus = "denied"
                 conn.execute(
                     "UPDATE approvals SET status='denied', shield_worker_id=?, shield_verdict=?, "
                     "shield_findings_json=?, decided_by='shield', decision_note='shield_blocked', "
-                    "decided_at=? WHERE id=? AND status='shield_running'",
-                    (shield_worker_id, verdict, findings_json, now, approval_id),
+                    "decided_at=? WHERE id=? AND status='shield_running' AND expires_at > ?",
+                    (shield_worker_id, verdict, findings_json, now, approval_id, now),
+                )
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
                 )
             else:
                 next_status = "shield_reviewed"
                 conn.execute(
                     "UPDATE approvals SET status='shield_reviewed', shield_worker_id=?, "
                     "shield_verdict=?, shield_findings_json=?, expires_at=? "
-                    "WHERE id=? AND status='shield_running'",
-                    (shield_worker_id, verdict, findings_json, new_expires, approval_id),
+                    "WHERE id=? AND status='shield_running' AND expires_at > ?",
+                    (shield_worker_id, verdict, findings_json, new_expires, approval_id, now),
                 )
+            collected.extend(
+                self.storage._insert_events_in_tx(
+                    conn,
+                    [
+                        (
+                            row["run_id"],
+                            row["worker_id"],
+                            "judge.verdict",
+                            {
+                                "approval_id": approval_id,
+                                "judge_role": "shield",
+                                "verdict": verdict,
+                                "findings": findings,
+                                "next_status": next_status,
+                            },
+                        )
+                    ],
+                    now=now,
+                )
+            )
             return row["run_id"], row["worker_id"], next_status
 
-        run_id, worker_id, next_status = await self.storage.write_tx(_update)
-        await self.storage.emit_events(
-            [
-                (
-                    run_id,
-                    worker_id,
-                    "judge.verdict",
-                    {
-                        "approval_id": approval_id,
-                        "judge_role": "shield",
-                        "verdict": verdict,
-                        "findings": findings,
-                        "next_status": next_status,
-                    },
-                )
-            ]
+        _run_id, _worker_id, next_status = await self.storage.write_tx(
+            _update, event_collector=collected
         )
-        if next_status == "denied":
+        if next_status in ("denied", "expired"):
             await self._resolve_waiter(
                 ApprovalResolution(
                     approval_id=approval_id,
-                    status="denied",
+                    status=next_status,
                     shield_verdict=verdict,
-                    decided_by="shield",
+                    decided_by="shield" if next_status == "denied" else "",
                 )
             )
         return next_status
@@ -282,21 +354,23 @@ class ApprovalManager:
         principal: Principal,
         scope_paths: list[str] | None = None,
         note: str = "",
-        tool_side_effect: str = "local_write",
+        tool_side_effect: str | None = None,
     ) -> ApprovalResolution:
         """Execute an atomic SQL CAS transition for human approval decisions."""
         now = time.time()
         validated_scopes: list[str] = []
         if decision == "allow_for_run_scope":
-            if tool_side_effect != "local_write":
-                raise ApprovalError("allow_for_run_scope applies only to local_write tools", 400)
             validated_scopes = validate_scope_paths(scope_paths)
 
         clean_note = self.storage.sanitize_text(note, max_bytes=1024)
+        collected: list = []
+        expired_hit = False
+        escalate_payload: tuple[str, str, dict[str, Any]] | None = None
 
-        def _cas(conn: sqlite3.Connection) -> tuple[str, str, ApprovalStatus]:
+        def _cas(conn: sqlite3.Connection) -> tuple[str, str, ApprovalStatus, str]:
+            nonlocal expired_hit, escalate_payload
             row = conn.execute(
-                "SELECT run_id, worker_id, tool_name, action_digest, risk_level, "
+                "SELECT run_id, worker_id, tool_name, action_digest, risk_level, diff_preview, "
                 "require_shield_approve, shield_verdict, status, expires_at "
                 "FROM approvals WHERE id=?",
                 (approval_id,),
@@ -307,13 +381,19 @@ class ApprovalManager:
                 raise ApprovalError("action_digest mismatch", 400)
             if row["status"] in ("allowed_once", "allowed_run_scope", "denied", "expired", "cancelled"):
                 raise ApprovalError(f"Approval already finalized ({row['status']})", 409)
+            shield_verdict = str(row["shield_verdict"] or "")
             if row["expires_at"] <= now:
                 conn.execute(
                     "UPDATE approvals SET status='expired', decided_at=? "
                     "WHERE id=? AND status IN ('pending', 'shield_running', 'shield_reviewed')",
                     (now, approval_id),
                 )
-                raise ApprovalError("Approval expired", 410)
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
+                )
+                expired_hit = True
+                return row["run_id"], row["worker_id"], "expired", shield_verdict
 
             if decision == "escalate_to_shield":
                 if row["status"] != "pending":
@@ -327,24 +407,31 @@ class ApprovalManager:
                 )
                 if cur.rowcount != 1:
                     raise ApprovalError("Approval state changed concurrently", 409)
-                return row["run_id"], row["worker_id"], "shield_running"
-
-            if decision == "deny":
+                try:
+                    params_obj = json.loads(row["diff_preview"])
+                    if not isinstance(params_obj, dict):
+                        params_obj = {"preview": row["diff_preview"]}
+                except ValueError:
+                    params_obj = {"preview": row["diff_preview"]}
+                escalate_payload = (approval_id, action_digest, params_obj)
+                next_status: ApprovalStatus = "shield_running"
+            elif decision == "deny":
                 cur = conn.execute(
                     "UPDATE approvals SET status='denied', decided_by=?, decision_note=?, decided_at=? "
-                    "WHERE id=? AND action_digest=? AND status IN ('pending', 'shield_running', 'shield_reviewed') "
-                    "AND expires_at > ?",
+                    "WHERE id=? AND action_digest=? "
+                    "AND status IN ('pending', 'shield_running', 'shield_reviewed') AND expires_at > ?",
                     (principal.id, clean_note, now, approval_id, action_digest, now),
                 )
                 if cur.rowcount != 1:
                     raise ApprovalError("Approval state changed concurrently", 409)
-                return row["run_id"], row["worker_id"], "denied"
-
-            # allow_once or allow_for_run_scope
-            if row["status"] == "shield_running":
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
+                )
+                next_status = "denied"
+            elif row["status"] == "shield_running":
                 raise ApprovalError("Cannot approve while shield review is still running", 409)
-
-            if decision == "allow_once":
+            elif decision == "allow_once":
                 cur = conn.execute(
                     "UPDATE approvals SET status='allowed_once', decided_by=?, decision_note=?, decided_at=? "
                     "WHERE id=? AND action_digest=? AND status IN ('pending', 'shield_reviewed') "
@@ -354,27 +441,82 @@ class ApprovalManager:
                 )
                 if cur.rowcount != 1:
                     raise ApprovalError("Approval cannot be granted in current state", 409)
-                return row["run_id"], row["worker_id"], "allowed_once"
-
-            # allow_for_run_scope
-            if row["risk_level"] != "P1" or row["require_shield_approve"] != 0 or row["tool_name"] == "web_fetch":
-                raise ApprovalError(
-                    "allow_for_run_scope is permitted only for P1 local_write without shield requirement",
-                    403,
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
                 )
-            cur = conn.execute(
-                "UPDATE approvals SET status='allowed_run_scope', scope_paths_json=?, decided_by=?, "
-                "decision_note=?, decided_at=? "
-                "WHERE id=? AND action_digest=? AND status IN ('pending', 'shield_reviewed') "
-                "AND risk_level = 'P1' AND require_shield_approve = 0 AND tool_name != 'web_fetch' "
-                "AND expires_at > ?",
-                (json.dumps(validated_scopes), principal.id, clean_note, now, approval_id, action_digest, now),
-            )
-            if cur.rowcount != 1:
-                raise ApprovalError("Approval state changed concurrently", 409)
-            return row["run_id"], row["worker_id"], "allowed_run_scope"
+                next_status = "allowed_once"
+            else:
+                # Authoritatively resolve side_effect from ToolRegistry (never default to local_write).
+                effective_side_effect = tool_side_effect
+                if self._registry is not None:
+                    manifest = self._registry.get_manifest(row["tool_name"])
+                    effective_side_effect = manifest.side_effect if manifest else None
+                if effective_side_effect != "local_write":
+                    raise ApprovalError(
+                        "allow_for_run_scope applies only to verified local_write tools", 403
+                    )
+                if row["risk_level"] != "P1" or row["require_shield_approve"] != 0:
+                    raise ApprovalError(
+                        "allow_for_run_scope is permitted only for P1 local_write without shield requirement",
+                        403,
+                    )
+                cur = conn.execute(
+                    "UPDATE approvals SET status='allowed_run_scope', scope_paths_json=?, decided_by=?, "
+                    "decision_note=?, decided_at=? "
+                    "WHERE id=? AND action_digest=? AND status IN ('pending', 'shield_reviewed') "
+                    "AND risk_level = 'P1' AND require_shield_approve = 0 AND expires_at > ?",
+                    (
+                        json.dumps(validated_scopes),
+                        principal.id,
+                        clean_note,
+                        now,
+                        approval_id,
+                        action_digest,
+                        now,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise ApprovalError("Approval state changed concurrently", 409)
+                conn.execute(
+                    "UPDATE workers SET status='running' WHERE id=? AND status='waiting_approval'",
+                    (row["worker_id"],),
+                )
+                next_status = "allowed_run_scope"
 
-        run_id, worker_id, next_status = await self.storage.write_tx(_cas)
+            collected.extend(
+                self.storage._insert_events_in_tx(
+                    conn,
+                    [
+                        (
+                            row["run_id"],
+                            row["worker_id"],
+                            "approval.resolved",
+                            {
+                                "approval_id": approval_id,
+                                "status": next_status,
+                                "decided_by": principal.id,
+                                "scope_paths": validated_scopes,
+                            },
+                        )
+                    ],
+                    now=now,
+                )
+            )
+            return row["run_id"], row["worker_id"], next_status, shield_verdict
+
+        run_id, _worker_id, next_status, shield_verdict = await self.storage.write_tx(
+            _cas, event_collector=collected
+        )
+
+        if expired_hit:
+            await self._resolve_waiter(
+                ApprovalResolution(
+                    approval_id=approval_id, status="expired", shield_verdict=shield_verdict
+                )
+            )
+            raise ApprovalError("Approval expired", 410)
+
         if next_status == "allowed_run_scope":
             async with self._lock:
                 existing = self._run_scopes.setdefault(run_id, [])
@@ -386,25 +528,14 @@ class ApprovalManager:
             approval_id=approval_id,
             status=next_status,
             scope_paths=tuple(validated_scopes),
+            shield_verdict=shield_verdict,
             decided_by=principal.id,
-        )
-        await self.storage.emit_events(
-            [
-                (
-                    run_id,
-                    worker_id,
-                    "approval.resolved",
-                    {
-                        "approval_id": approval_id,
-                        "status": next_status,
-                        "decided_by": principal.id,
-                        "scope_paths": validated_scopes,
-                    },
-                )
-            ]
         )
         if next_status in ("allowed_once", "allowed_run_scope", "denied"):
             await self._resolve_waiter(res)
+        elif next_status == "shield_running" and escalate_payload and self._on_escalate:
+            aid, digest, params_obj = escalate_payload
+            await self._on_escalate(aid, digest, params_obj)
         return res
 
     async def cancel_for_run(self, run_id: str) -> int:
@@ -464,6 +595,7 @@ __all__ = [
     "ApprovalError",
     "ApprovalManager",
     "ApprovalResolution",
+    "EscalateCallback",
     "compute_action_digest",
     "path_matches_scope",
     "validate_scope_paths",

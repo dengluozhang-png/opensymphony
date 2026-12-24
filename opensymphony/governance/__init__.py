@@ -15,10 +15,10 @@ from .precedent import PrecedentMatch, PrecedentStore
 from .taint import PolicyAction, TaintEngine, decide_policy, extract_exact_urls, normalize_exact_url
 
 __all__ = [
+    "BUILTIN_MANIFESTS",
     "ApprovalError",
     "ApprovalManager",
     "ApprovalResolution",
-    "BUILTIN_MANIFESTS",
     "BudgetReservation",
     "BudgetTracker",
     "ExecutionGate",

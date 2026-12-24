@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["safe_path_component", "is_within"]
+__all__ = ["is_within", "safe_path_component"]
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}

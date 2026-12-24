@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -22,13 +23,20 @@ from ..models import (
 )
 from ..storage.db import StorageEngine
 from ..tools.base import ToolExecContext, ToolResult, _mint_capability_token
-from ..tools.net_guard import AsyncNetGuard, SSRFBlockedError, validate_url
+from ..tools.net_guard import (
+    AsyncNetGuard,
+    RedirectBlockedByPolicyError,
+    SSRFBlockedError,
+    validate_url,
+)
 from ..tools.path_guard import PathGuardError, WorkspacePathGuard
-from .approval import ApprovalManager, compute_action_digest
+from .approval import ApprovalError, ApprovalManager, compute_action_digest
 from .budget import BudgetTracker
 from .manifest import ToolRegistry
 from .precedent import PrecedentStore
-from .taint import TaintEngine, decide_policy
+from .taint import TaintEngine, decide_policy, normalize_exact_url
+
+logger = logging.getLogger("symphony.gate")
 
 
 @dataclass
@@ -83,6 +91,25 @@ class ExecutionGate:
         self._path_locks: dict[str, asyncio.Lock] = {}
         self._path_locks_guard = asyncio.Lock()
         self._path_guards: dict[str, WorkspacePathGuard] = {}
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+
+        # Wire authoritative registry and manual escalation hook into ApprovalManager.
+        self.approvals.set_registry(self.registry)
+        self.approvals.set_on_escalate(self._schedule_shield_review)
+
+    def _schedule_shield_review(
+        self, approval_id: str, action_digest: str, params: dict[str, Any]
+    ) -> Awaitable[None]:
+        async def _spawn() -> None:
+            task = asyncio.create_task(self._run_shield_review(approval_id, action_digest, params))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+        return _spawn()
+
+    async def wait_background_tasks(self) -> None:
+        while self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
 
     def get_path_guard(self, workspace_root: str | Path) -> WorkspacePathGuard:
         key = str(Path(workspace_root).resolve())
@@ -117,6 +144,7 @@ class ExecutionGate:
         now = time.time()
         params_preview = self.storage.sanitize_json(inv.params)
         taints = sorted(inv.taint_ids)
+        collected: list = []
 
         def _insert(conn: sqlite3.Connection) -> None:
             conn.execute(
@@ -141,8 +169,62 @@ class ExecutionGate:
                     now,
                 ),
             )
+            if decision in ("deny", "guard_triggered", "budget_exceeded", "conflict"):
+                collected.extend(
+                    self.storage._insert_events_in_tx(
+                        conn,
+                        [
+                            (
+                                inv.run_id,
+                                inv.worker_id,
+                                "gate.blocked",
+                                {
+                                    "tool_name": inv.tool_name,
+                                    "decision": decision,
+                                    "risk_level": risk_level,
+                                    "reason": result_status,
+                                },
+                            )
+                        ],
+                        now=now,
+                    )
+                )
 
-        await self.storage.write_tx(_insert)
+        await self.storage.write_tx(_insert, event_collector=collected)
+
+    async def _check_live_reauthorization(
+        self,
+        *,
+        inv: ToolInvocation,
+        run_state: RunRuntimeState,
+        side_effect: Any,
+        effective_risk: RiskLevel,
+        target_url: str | None,
+        had_shield_approval: bool,
+    ) -> str | None:
+        """Re-check cancellation, mode downgrade, and late taints immediately before tool execution."""
+        w_status = run_state.worker_statuses.get(inv.worker_id, "running")
+        if run_state.cancelled or w_status in ("suspended", "cancelled", "failed", "completed"):
+            return f"run_cancelled_or_worker_{w_status}"
+        if run_state.effective_mode == "plan":
+            await self.approvals.revoke_run_scopes(inv.run_id)
+
+        latest_taints = frozenset(inv.taint_ids) | frozenset(run_state.tainted_ids)
+        rechecked = decide_policy(
+            tainted=bool(latest_taints),
+            privileged_data_accessed=inv.privileged_data_accessed or run_state.privileged_data_accessed,
+            side_effect=side_effect,
+            effective_risk=effective_risk,
+            mode=run_state.effective_mode,
+            target_url=target_url,
+            prompt_exact_urls=inv.prompt_exact_urls,
+            taint_escalation_enabled=self.gov_cfg.taint_escalation,
+        )
+        if rechecked == "DENY":
+            return f"policy_downgraded_to_deny(mode={run_state.effective_mode},tainted={bool(latest_taints)})"
+        if rechecked == "SHIELD_THEN_ASK" and not had_shield_approval:
+            return "late_taint_requires_shield_approval"
+        return None
 
     async def execute(self, inv: ToolInvocation, run_state: RunRuntimeState) -> ToolResult:
         t0 = time.monotonic()
@@ -197,7 +279,7 @@ class ExecutionGate:
                 error=f"Tool {inv.tool_name!r} not allowed in trust_zone {inv.trust_zone!r}",
             )
 
-        # Step 3: Declarative path / URL guards + dynamic P0 escalation.
+        # Step 3: Declarative path / URL guards + strict non-null typing + dynamic P0 escalation.
         path_guard = self.get_path_guard(inv.workspace_root)
         normalized_params = dict(inv.params)
         effective_risk: RiskLevel = manifest.risk_level
@@ -208,11 +290,21 @@ class ExecutionGate:
             raw_val = inv.params.get(pf)
             if raw_val is None and inv.tool_name in ("list_dir", "search_corpus"):
                 raw_val = "."
-            if raw_val is None:
-                continue
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                await self._audit_tool_call(
+                    inv=inv,
+                    action_digest="",
+                    decision="deny",
+                    risk_level=effective_risk,
+                    result_status="invalid_path_param",
+                    duration_ms=(time.monotonic() - t0) * 1000,
+                )
+                return ToolResult(
+                    status="denied", error=f"Parameter {pf!r} must be a non-empty string"
+                )
             allow_root = inv.tool_name in ("list_dir", "search_corpus")
             try:
-                _resolved, rel_posix = path_guard.check_path(str(raw_val), allow_root=allow_root)
+                _resolved, rel_posix = path_guard.check_path(raw_val, allow_root=allow_root)
             except PathGuardError as exc:
                 await self._audit_tool_call(
                     inv=inv,
@@ -231,9 +323,19 @@ class ExecutionGate:
 
         for uf in manifest.url_fields:
             raw_url = inv.params.get(uf)
-            if not raw_url:
-                continue
-            target_url = str(raw_url).strip()
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                await self._audit_tool_call(
+                    inv=inv,
+                    action_digest="",
+                    decision="deny",
+                    risk_level=effective_risk,
+                    result_status="invalid_url_param",
+                    duration_ms=(time.monotonic() - t0) * 1000,
+                )
+                return ToolResult(
+                    status="denied", error=f"Parameter {uf!r} must be a non-empty string"
+                )
+            target_url = raw_url.strip()
             try:
                 validate_url(target_url)
             except SSRFBlockedError as exc:
@@ -246,11 +348,12 @@ class ExecutionGate:
                     duration_ms=(time.monotonic() - t0) * 1000,
                 )
                 return ToolResult(status="guard_triggered", error=str(exc))
+            normalized_params[uf] = target_url
 
         base_file_sha256 = ""
         if manifest.side_effect == "local_write" and primary_rel_path:
             try:
-                base_file_sha256 = path_guard.file_sha256(primary_rel_path)
+                base_file_sha256 = await asyncio.to_thread(path_guard.file_sha256, primary_rel_path)
             except PathGuardError as exc:
                 await self._audit_tool_call(
                     inv=inv,
@@ -293,8 +396,9 @@ class ExecutionGate:
             )
             return ToolResult(status="denied", error=f"Budget exceeded: {budget_reason}")
 
-        # Step 5: Policy, precedents, taint escalation, and approval FSM.
+        # Step 5: Policy, precedents, taint escalation, and atomic approval FSM.
         decision_used: GateDecisionKind = "allow"
+        had_shield_approval = False
         is_tainted = bool(combined_taints)
         priv_accessed = inv.privileged_data_accessed or run_state.privileged_data_accessed
 
@@ -309,7 +413,6 @@ class ExecutionGate:
             taint_escalation_enabled=self.gov_cfg.taint_escalation,
         )
 
-        # Precedent DENY always wins; ALLOW never relaxes tainted/P0/external_net.
         prec = await self.precedents.evaluate(
             workspace_root_key=path_guard.workspace_root_key,
             tool_name=inv.tool_name,
@@ -327,9 +430,13 @@ class ExecutionGate:
                 result_status=f"precedent_deny:{prec.id}",
                 duration_ms=(time.monotonic() - t0) * 1000,
             )
-            return ToolResult(status="denied", error=f"Denied by policy precedent {prec.id}: {prec.reasoning}")
+            return ToolResult(
+                status="denied", error=f"Denied by policy precedent {prec.id}: {prec.reasoning}"
+            )
 
-        # Scoped run permission only applies to TAINTED + P1 local_write in build mode.
+        if run_state.effective_mode == "plan":
+            await self.approvals.revoke_run_scopes(inv.run_id)
+
         if (
             policy_action == "ASK"
             and is_tainted
@@ -354,12 +461,16 @@ class ExecutionGate:
             )
             return ToolResult(
                 status="denied",
-                error=f"Policy denied {inv.tool_name} (risk={effective_risk}, mode={run_state.effective_mode}, tainted={is_tainted})",
+                error=(
+                    f"Policy denied {inv.tool_name} "
+                    f"(risk={effective_risk}, mode={run_state.effective_mode}, tainted={is_tainted})"
+                ),
             )
 
         if policy_action in ("ASK", "SHIELD_THEN_ASK"):
             require_shield = policy_action == "SHIELD_THEN_ASK"
-            diff_preview = canonical_json(normalized_params)
+            sanitized_preview_obj = self.storage.redactor.sanitize_value(normalized_params)
+            diff_preview = canonical_json(sanitized_preview_obj)
             approval_id, _status, waiter = await self.approvals.create_request(
                 run_id=inv.run_id,
                 worker_id=inv.worker_id,
@@ -372,11 +483,25 @@ class ExecutionGate:
                 require_shield_approve=require_shield,
             )
             if require_shield:
-                asyncio.create_task(
-                    self._run_shield_review(approval_id, action_digest, normalized_params)
-                )
+                await self._schedule_shield_review(approval_id, action_digest, normalized_params)
 
-            resolution = await waiter
+            try:
+                resolution = await asyncio.wait_for(
+                    waiter, timeout=float(self.approvals.ttl_seconds) + 5.0
+                )
+            except TimeoutError:
+                await self.approvals.expire_approval(approval_id)
+                await self.budget.rollback(reservation)
+                await self._audit_tool_call(
+                    inv=inv,
+                    action_digest=action_digest,
+                    decision="timeout",
+                    risk_level=effective_risk,
+                    result_status="approval_wait_timeout",
+                    duration_ms=(time.monotonic() - t0) * 1000,
+                )
+                return ToolResult(status="timeout", error=f"Approval {approval_id} timed out")
+
             if resolution.status not in ("allowed_once", "allowed_run_scope"):
                 await self.budget.rollback(reservation)
                 await self._audit_tool_call(
@@ -391,9 +516,31 @@ class ExecutionGate:
                     status="denied",
                     error=f"Approval {approval_id} resolved as {resolution.status}",
                 )
-            decision_used = "scoped_approved" if resolution.status == "allowed_run_scope" else "approved"
+            had_shield_approval = require_shield or resolution.shield_verdict == "approve"
+            decision_used = (
+                "scoped_approved" if resolution.status == "allowed_run_scope" else "approved"
+            )
 
-        # Step 6: Bounded execution (with path lock & base_file_sha256 drift check for writes).
+        # Build redirect validator enforcing exact-URL policy on every hop under Lethal Trifecta.
+        redirect_validator: Callable[[str], None] | None = None
+        if manifest.side_effect == "external_net":
+
+            def _validate_redirect(next_url: str) -> None:
+                latest_tainted = bool(inv.taint_ids) or bool(run_state.tainted_ids)
+                latest_priv = inv.privileged_data_accessed or run_state.privileged_data_accessed
+                if latest_tainted or latest_priv:
+                    try:
+                        norm_next = normalize_exact_url(next_url)
+                    except ValueError as exc:
+                        raise RedirectBlockedByPolicyError(str(exc)) from exc
+                    if norm_next not in inv.prompt_exact_urls:
+                        raise RedirectBlockedByPolicyError(
+                            f"Redirect to unprompted URL blocked under tainted/privileged context: {norm_next!r}"
+                        )
+
+            redirect_validator = _validate_redirect
+
+        # Step 6: Live re-authorization & bounded execution.
         cancel_event = threading.Event()
         exec_ctx = ToolExecContext(
             run_id=inv.run_id,
@@ -401,6 +548,7 @@ class ExecutionGate:
             workspace_root=path_guard.workspace_root,
             path_guard=path_guard,
             net_guard=self._net_guard,
+            redirect_validator=redirect_validator,
             cancel_event=cancel_event,
             max_output_bytes=manifest.max_output_bytes,
         )
@@ -410,11 +558,27 @@ class ExecutionGate:
             if manifest.side_effect == "local_write" and primary_rel_path:
                 path_lock = await self._get_path_lock(lock_key)
                 async with path_lock:
-                    # Re-check effective_mode in case build -> plan happened while waiting approval.
-                    if run_state.effective_mode == "plan" and is_tainted:
+                    reauth_err = await self._check_live_reauthorization(
+                        inv=inv,
+                        run_state=run_state,
+                        side_effect=manifest.side_effect,
+                        effective_risk=effective_risk,
+                        target_url=target_url,
+                        had_shield_approval=had_shield_approval,
+                    )
+                    if reauth_err is not None:
                         await self.budget.rollback(reservation)
-                        return ToolResult(status="denied", error="Mode downgraded to plan while awaiting approval")
-                    current_sha = path_guard.file_sha256(primary_rel_path)
+                        await self._audit_tool_call(
+                            inv=inv,
+                            action_digest=action_digest,
+                            decision="deny",
+                            risk_level=effective_risk,
+                            result_status=reauth_err,
+                            duration_ms=(time.monotonic() - t0) * 1000,
+                        )
+                        return ToolResult(status="denied", error=f"Blocked before execution: {reauth_err}")
+
+                    current_sha = await asyncio.to_thread(path_guard.file_sha256, primary_rel_path)
                     if current_sha != base_file_sha256:
                         await self.budget.rollback(reservation)
                         await self._audit_tool_call(
@@ -437,6 +601,26 @@ class ExecutionGate:
                         timeout=manifest.timeout_s,
                     )
             else:
+                reauth_err = await self._check_live_reauthorization(
+                    inv=inv,
+                    run_state=run_state,
+                    side_effect=manifest.side_effect,
+                    effective_risk=effective_risk,
+                    target_url=target_url,
+                    had_shield_approval=had_shield_approval,
+                )
+                if reauth_err is not None:
+                    await self.budget.rollback(reservation)
+                    await self._audit_tool_call(
+                        inv=inv,
+                        action_digest=action_digest,
+                        decision="deny",
+                        risk_level=effective_risk,
+                        result_status=reauth_err,
+                        duration_ms=(time.monotonic() - t0) * 1000,
+                    )
+                    return ToolResult(status="denied", error=f"Blocked before execution: {reauth_err}")
+
                 cap = _mint_capability_token(
                     tool_name=inv.tool_name, run_id=inv.run_id, worker_id=inv.worker_id
                 )
@@ -444,9 +628,9 @@ class ExecutionGate:
                     tool._execute(cap, normalized_params, exec_ctx),
                     timeout=manifest.timeout_s,
                 )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             cancel_event.set()
-            await self.budget.rollback(reservation)
+            # Keep budget consumed on timeout to prevent free DoS retry loops.
             await self._audit_tool_call(
                 inv=inv,
                 action_digest=action_digest,
@@ -457,8 +641,10 @@ class ExecutionGate:
             )
             return ToolResult(status="timeout", error=f"Tool {inv.tool_name!r} timed out")
 
-        # Step 7: Persist audit record & update taint ledger / privileged_data_accessed.
+        # Step 7: Persist audit record, taint ledger, DB taint/privileged flags, and events.
         new_taints: set[str] = set()
+        priv_updated = False
+        latest_taints_for_write = frozenset(inv.taint_ids) | frozenset(run_state.tainted_ids)
         if result.ok:
             if manifest.side_effect == "local_write" and primary_rel_path:
                 if result.metadata.get("deleted"):
@@ -466,16 +652,18 @@ class ExecutionGate:
                         workspace_root_key=path_guard.workspace_root_key,
                         rel_path=primary_rel_path,
                     )
-                elif is_tainted and result.metadata.get("mutated"):
+                elif latest_taints_for_write and result.metadata.get("mutated"):
                     await self.taint_engine.mark_artifact_tainted(
                         workspace_root_key=path_guard.workspace_root_key,
                         rel_path=primary_rel_path,
                         content_sha256=str(result.metadata.get("sha256", "")),
-                        taint_ids=combined_taints,
+                        taint_ids=latest_taints_for_write,
                         run_id=inv.run_id,
                     )
-            elif manifest.side_effect == "none" and inv.tool_name in ("file_read", "search_corpus"):
-                if run_state.workspace_trust == "trusted":
+            elif manifest.side_effect == "none" and inv.tool_name in ("file_read", "search_corpus", "list_dir"):
+                if inv.tool_name in ("file_read", "search_corpus") and run_state.workspace_trust == "trusted":
+                    if not run_state.privileged_data_accessed:
+                        priv_updated = True
                     run_state.privileged_data_accessed = True
                 files_checked = (
                     [primary_rel_path]
@@ -487,11 +675,14 @@ class ExecutionGate:
                         workspace_root_key=path_guard.workspace_root_key, rel_path=fp
                     )
                     new_taints.update(found)
-                if run_state.workspace_trust == "untrusted" and files_checked:
+                if run_state.workspace_trust == "untrusted" and (
+                    files_checked or inv.tool_name == "list_dir"
+                ):
                     tid = await self.taint_engine.record_provenance(
                         run_id=inv.run_id,
+                        session_id=None,
                         source_type="untrusted_workspace_file",
-                        source_uri=files_checked[0],
+                        source_uri=files_checked[0] if files_checked else primary_rel_path,
                         producer_worker_id=inv.worker_id,
                         content=canonical_json(result.output),
                     )
@@ -499,28 +690,44 @@ class ExecutionGate:
             elif manifest.produces_taint:
                 tid = await self.taint_engine.record_provenance(
                     run_id=inv.run_id,
+                    session_id=None,
                     source_type="web_fetch",
                     source_uri=str(result.metadata.get("source_uri", target_url or "")),
                     producer_worker_id=inv.worker_id,
                     content=canonical_json(result.output),
                 )
                 new_taints.add(tid)
-        else:
-            await self.budget.rollback(reservation)
 
-        if new_taints:
+        if new_taints or priv_updated:
             run_state.tainted_ids.update(new_taints)
-            result = ToolResult(
-                status=result.status,
-                output=result.output,
-                error=result.error,
-                metadata={**result.metadata, "taint_ids": sorted(new_taints)},
+            await self.taint_engine.persist_taint_state(
+                run_id=inv.run_id,
+                session_id=inv.session_id,
+                worker_id=inv.worker_id,
+                taint_ids=new_taints,
+                privileged_data_accessed=run_state.privileged_data_accessed,
             )
+            if new_taints:
+                result = ToolResult(
+                    status=result.status,
+                    output=result.output,
+                    error=result.error,
+                    metadata={**result.metadata, "taint_ids": sorted(new_taints)},
+                )
+
+        if result.ok:
+            audit_decision: GateDecisionKind = decision_used
+        elif result.status == "guard_triggered":
+            audit_decision = "guard_triggered"
+        elif result.status == "timeout":
+            audit_decision = "timeout"
+        else:
+            audit_decision = "deny"
 
         await self._audit_tool_call(
             inv=inv,
             action_digest=action_digest,
-            decision=decision_used if result.ok else "guard_triggered" if result.status == "guard_triggered" else decision_used,
+            decision=audit_decision,
             risk_level=effective_risk,
             result_status=result.status,
             duration_ms=(time.monotonic() - t0) * 1000,
@@ -533,15 +740,21 @@ class ExecutionGate:
         verdict: Any = "block"
         findings: list[dict[str, Any]] = []
         if self._shield_reviewer is None:
-            findings = [{"severity": "high", "message": "No shield reviewer configured (fail-closed)"}]
+            findings = [
+                {"severity": "high", "message": "No shield reviewer configured (fail-closed)"}
+            ]
         else:
             try:
-                raw_verdict, raw_findings = await self._shield_reviewer(approval_id, action_digest, params)
+                raw_verdict, raw_findings = await self._shield_reviewer(
+                    approval_id, action_digest, params
+                )
                 verdict = "approve" if raw_verdict == "approve" else "block"
                 findings = raw_findings if isinstance(raw_findings, list) else []
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - shield failure must always fail closed
                 verdict = "block"
-                findings = [{"severity": "high", "message": f"Shield review failed (fail-closed): {exc}"}]
+                findings = [
+                    {"severity": "high", "message": f"Shield review failed (fail-closed): {exc}"}
+                ]
         try:
             await self.approvals.record_shield_result(
                 approval_id=approval_id,
@@ -549,8 +762,8 @@ class ExecutionGate:
                 verdict=verdict,
                 findings=findings,
             )
-        except Exception:
-            pass
+        except ApprovalError as exc:
+            logger.warning("Failed recording shield result for %s: %s", approval_id, exc)
 
 
 __all__ = ["ExecutionGate", "RunRuntimeState", "ShieldReviewerFn"]

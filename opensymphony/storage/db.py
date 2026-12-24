@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -18,6 +19,8 @@ from typing import Any, TypeVar
 
 from ..models import EventEnvelope
 from .redaction import DEFAULT_FIELD_MAX_BYTES, MESSAGE_CONTENT_MAX_BYTES, SecretRegistry
+
+logger = logging.getLogger("symphony.storage")
 
 T = TypeVar("T")
 
@@ -47,10 +50,11 @@ class StorageEngine:
     Invariants:
     - All mutations run sequentially on a dedicated single-thread executor inside
       explicit ``BEGIN IMMEDIATE ... COMMIT`` transactions.
-    - All read queries run on a bounded read-only pool opened with ``mode=ro`` and
-      ``PRAGMA query_only=ON`` (never blocking the asyncio event loop).
-    - Committed events are passed to ``on_events_committed`` in strict ``seq`` order
-      so SSE broadcasting can never reorder events.
+    - All read queries run on a bounded read-only pool opened with RFC-encoded
+      ``Path.as_uri() + '?mode=ro'`` and ``PRAGMA query_only=ON``.
+    - Committed events are scheduled on the asyncio loop via
+      ``call_soon_threadsafe`` strictly from the writer thread AFTER ``COMMIT``
+      succeeds, preserving exact ``seq`` broadcast order.
     """
 
     def __init__(
@@ -64,6 +68,7 @@ class StorageEngine:
         self.redactor = redactor or SecretRegistry()
         self._read_workers = max(1, read_workers)
         self._on_events_committed = on_events_committed
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._write_exec: ThreadPoolExecutor | None = None
         self._read_exec: ThreadPoolExecutor | None = None
         self._write_conn: sqlite3.Connection | None = None
@@ -74,6 +79,15 @@ class StorageEngine:
 
     def set_event_callback(self, cb: Callable[[list[EventEnvelope]], None] | None) -> None:
         self._on_events_committed = cb
+
+    def _dispatch_committed_events(self, events: list[EventEnvelope]) -> None:
+        """Called ONLY from the writer thread right after COMMIT succeeds."""
+        cb = self._on_events_committed
+        if not cb or not events:
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(cb, events)
 
     def _init_writer_sync(self) -> None:
         _set_private_dir(self.db_path.parent)
@@ -103,7 +117,7 @@ class StorageEngine:
         conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)
         if conn is not None:
             return conn
-        uri = f"file:{self.db_path}?mode=ro"
+        uri = f"{self.db_path.as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         _apply_common_pragmas(conn)
@@ -116,15 +130,21 @@ class StorageEngine:
     async def start(self) -> None:
         if self._started:
             return
-        self._write_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="symphony-db-w")
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._write_exec, self._init_writer_sync)
-        # Crash reconciliation must complete before read pool opens.
-        await self.reconcile_orphans_on_startup()
-        self._read_exec = ThreadPoolExecutor(
-            max_workers=self._read_workers, thread_name_prefix="symphony-db-r"
-        )
-        self._started = True
+        self._loop = asyncio.get_running_loop()
+        write_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="symphony-db-w")
+        try:
+            await self._loop.run_in_executor(write_exec, self._init_writer_sync)
+            self._write_exec = write_exec
+            # Crash reconciliation must complete before read pool opens.
+            await self.reconcile_orphans_on_startup()
+            self._read_exec = ThreadPoolExecutor(
+                max_workers=self._read_workers, thread_name_prefix="symphony-db-r"
+            )
+            self._started = True
+        except Exception:
+            self._write_exec = None
+            write_exec.shutdown(wait=True)
+            raise
 
     async def stop(self) -> None:
         if not self._started:
@@ -137,8 +157,8 @@ class StorageEngine:
             for conn in self._read_conns:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    logger.warning("Failed closing read SQLite connection: %s", exc)
             self._read_conns.clear()
         if self._write_exec is not None:
             loop = asyncio.get_running_loop()
@@ -152,12 +172,13 @@ class StorageEngine:
             return
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error as exc:
+            logger.warning("WAL checkpoint during shutdown failed: %s", exc)
         finally:
             conn.close()
             self._write_conn = None
 
     def checkpoint_sync(self) -> tuple[int, int, int]:
-        """Run wal_checkpoint(TRUNCATE) on the writer thread (for tests/maintenance)."""
         assert self._write_conn is not None
         row = self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
         return (int(row[0]), int(row[1]), int(row[2]))
@@ -167,8 +188,51 @@ class StorageEngine:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._write_exec, self.checkpoint_sync)
 
-    async def write_tx(self, fn: Callable[[sqlite3.Connection], T]) -> T:
-        """Execute ``fn(conn)`` inside an atomic ``BEGIN IMMEDIATE`` write transaction."""
+    def _insert_events_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        items: list[tuple[str, str, str, dict[str, Any]]],
+        now: float | None = None,
+    ) -> list[EventEnvelope]:
+        ts = now if now is not None else time.time()
+        committed: list[EventEnvelope] = []
+        for run_id, worker_id, event_type, payload in items:
+            sanitized_obj = self.redactor.sanitize_value(
+                payload, max_bytes=DEFAULT_FIELD_MAX_BYTES
+            )
+            payload_json = json.dumps(sanitized_obj, ensure_ascii=False, separators=(",", ":"))
+            cur = conn.execute(
+                "INSERT INTO events (run_id, worker_id, event_type, payload_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (run_id, worker_id, event_type, payload_json, ts),
+            )
+            committed.append(
+                EventEnvelope(
+                    seq=int(cur.lastrowid),
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    event_type=event_type,
+                    payload=(
+                        sanitized_obj
+                        if isinstance(sanitized_obj, dict)
+                        else {"value": sanitized_obj}
+                    ),
+                    created_at=ts,
+                )
+            )
+        return committed
+
+    async def write_tx(
+        self,
+        fn: Callable[[sqlite3.Connection], T],
+        *,
+        event_collector: list[EventEnvelope] | None = None,
+    ) -> T:
+        """Execute ``fn(conn)`` inside an atomic ``BEGIN IMMEDIATE`` write transaction.
+
+        If ``event_collector`` is populated during ``fn``, those events are dispatched
+        from the writer thread strictly after ``COMMIT`` succeeds.
+        """
         if self._write_exec is None:
             raise RuntimeError("StorageEngine not started")
         loop = asyncio.get_running_loop()
@@ -180,11 +244,16 @@ class StorageEngine:
             try:
                 result = fn(conn)
                 conn.execute("COMMIT;")
-                return result
             except Exception:
                 if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except sqlite3.Error as rb_exc:
+                        logger.warning("SQLite ROLLBACK failed: %s", rb_exc)
                 raise
+            if event_collector:
+                self._dispatch_committed_events(list(event_collector))
+            return result
 
         return await loop.run_in_executor(self._write_exec, _runner)
 
@@ -200,13 +269,14 @@ class StorageEngine:
                 return fn(conn)
             finally:
                 if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except sqlite3.Error as rb_exc:
+                        logger.warning("Read-pool ROLLBACK failed: %s", rb_exc)
 
         return await loop.run_in_executor(self._read_exec, _runner)
 
-    def sanitize_json(
-        self, payload: Any, max_bytes: int = DEFAULT_FIELD_MAX_BYTES
-    ) -> str:
+    def sanitize_json(self, payload: Any, max_bytes: int = DEFAULT_FIELD_MAX_BYTES) -> str:
         sanitized = self.redactor.sanitize_value(payload, max_bytes=max_bytes)
         return json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
 
@@ -217,42 +287,17 @@ class StorageEngine:
     async def emit_events(
         self, items: list[tuple[str, str, str, dict[str, Any]]]
     ) -> list[EventEnvelope]:
-        """Persist a batch of ``(run_id, worker_id, event_type, payload)`` atomically.
-
-        Broadcasts to ``_on_events_committed`` strictly AFTER ``COMMIT`` succeeds.
-        """
+        """Persist a batch of events atomically and broadcast in commit seq order."""
         if not items:
             return []
-        now = time.time()
+        collected: list[EventEnvelope] = []
 
         def _insert(conn: sqlite3.Connection) -> list[EventEnvelope]:
-            committed: list[EventEnvelope] = []
-            for run_id, worker_id, event_type, payload in items:
-                sanitized_obj = self.redactor.sanitize_value(
-                    payload, max_bytes=DEFAULT_FIELD_MAX_BYTES
-                )
-                payload_json = json.dumps(sanitized_obj, ensure_ascii=False, separators=(",", ":"))
-                cur = conn.execute(
-                    "INSERT INTO events (run_id, worker_id, event_type, payload_json, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (run_id, worker_id, event_type, payload_json, now),
-                )
-                committed.append(
-                    EventEnvelope(
-                        seq=int(cur.lastrowid),
-                        run_id=run_id,
-                        worker_id=worker_id,
-                        event_type=event_type,
-                        payload=sanitized_obj if isinstance(sanitized_obj, dict) else {"value": sanitized_obj},
-                        created_at=now,
-                    )
-                )
+            committed = self._insert_events_in_tx(conn, items)
+            collected.extend(committed)
             return committed
 
-        committed = await self.write_tx(_insert)
-        if self._on_events_committed and committed:
-            self._on_events_committed(committed)
-        return committed
+        return await self.write_tx(_insert, event_collector=collected)
 
     async def reconcile_orphans_on_startup(self) -> dict[str, int]:
         """Converge non-terminal runs, workers, and approvals left by a previous crash."""
