@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -344,14 +345,6 @@ class SymphonyTUI(App[None]):
         clear_all_log: bool = False,
     ) -> None:
         await self._cancel_sse_task()
-        tabs = self.query_one("#track-tabs", TabbedContent)
-        tab_ids = [
-            pane.id
-            for pane in tabs.query(TabPane)
-            if pane.id and pane.id.startswith("tab-w-")
-        ]
-        for tab_id in tab_ids:
-            await tabs.remove_pane(tab_id)
         self._worker_panes.clear()
         self._worker_dom_ids.clear()
         self._inflight_approvals.clear()
@@ -359,10 +352,29 @@ class SymphonyTUI(App[None]):
             run_id,
             self.state.active_run_mode if mode is None else mode,
         )
-        self.query_one("#telemetry-view", RichLog).clear()
-        if clear_all_log:
-            self.query_one("#all-tracks-log", RichLog).clear()
+        if not self.is_mounted:
+            return
+        try:
+            tabs = self.query_one("#track-tabs", TabbedContent)
+            tab_ids = [
+                pane.id
+                for pane in tabs.query(TabPane)
+                if pane.id and pane.id.startswith("tab-w-")
+            ]
+            for tab_id in tab_ids:
+                if not self.is_mounted:
+                    return
+                await tabs.remove_pane(tab_id)
+            if not self.is_mounted:
+                return
+            self.query_one("#telemetry-view", RichLog).clear()
+            if clear_all_log:
+                self.query_one("#all-tracks-log", RichLog).clear()
+        except NoMatches:
+            return
         await self._refresh_sidebar()
+        if not self.is_mounted:
+            return
         self._refresh_header()
 
     async def _bootstrap(self) -> None:
@@ -400,66 +412,92 @@ class SymphonyTUI(App[None]):
         self.state.run_tainted = bool(sess.get("tainted"))
         self.state.taint_ids = [sanitize_terminal_text(x) for x in (sess.get("taint_ids") or [])]
         self.state.history_messages = msgs
-        all_log = self.query_one("#all-tracks-log", RichLog)
-        for m in msgs:
-            role = escape_rich_text(m.get("role", "user"))
-            content = m.get("content")
-            txt = content.get("text", "") if isinstance(content, dict) else str(content)
-            tainted_tag = " [bold #ff7b72]TAINTED[/]" if m.get("taint_ids") else ""
-            all_log.write(f"[bold #8b949e]{role}{tainted_tag}:[/] {escape_rich_text(txt)}")
+        if not self.is_mounted:
+            return
+        try:
+            all_log = self.query_one("#all-tracks-log", RichLog)
+            for m in msgs:
+                role = escape_rich_text(m.get("role", "user"))
+                content = m.get("content")
+                txt = content.get("text", "") if isinstance(content, dict) else str(content)
+                tainted_tag = " [bold #ff7b72]TAINTED[/]" if m.get("taint_ids") else ""
+                all_log.write(f"[bold #8b949e]{role}{tainted_tag}:[/] {escape_rich_text(txt)}")
+        except NoMatches:
+            return
         self._refresh_header()
 
     async def _refresh_sidebar(self) -> None:
-        sess_list = self.query_one("#session-list", ListView)
-        await sess_list.clear()
-        for s in self.state.sessions:
-            sid = str(s.get("id", ""))
-            mark = "● " if sid == self.state.active_session_id else "  "
-            t_flag = " !" if s.get("tainted") else ""
-            label = sanitize_terminal_text(
-                f"{mark}{sid[:12]} [{s.get('mode', 'plan')}]{t_flag}"
-            )
-            await sess_list.append(ListItem(Label(label, markup=False), name=sid))
+        if not self.is_mounted:
+            return
+        try:
+            sess_list = self.query_one("#session-list", ListView)
+            await sess_list.clear()
+            for s in self.state.sessions:
+                if not self.is_mounted:
+                    return
+                sid = str(s.get("id", ""))
+                mark = "● " if sid == self.state.active_session_id else "  "
+                t_flag = " !" if s.get("tainted") else ""
+                label = sanitize_terminal_text(
+                    f"{mark}{sid[:12]} [{s.get('mode', 'plan')}]{t_flag}"
+                )
+                await sess_list.append(ListItem(Label(label, markup=False), name=sid))
 
-        track_list = self.query_one("#track-list", ListView)
-        await track_list.clear()
-        for wid, tr in self.state.tracks.items():
-            t_flag = " !" if tr.tainted else ""
-            label = sanitize_terminal_text(f"{tr.role}:{wid[:8]} ({tr.status}){t_flag}")
-            await track_list.append(ListItem(Label(label, markup=False), name=wid))
+            if not self.is_mounted:
+                return
+            track_list = self.query_one("#track-list", ListView)
+            await track_list.clear()
+            for wid, tr in self.state.tracks.items():
+                if not self.is_mounted:
+                    return
+                t_flag = " !" if tr.tainted else ""
+                label = sanitize_terminal_text(f"{tr.role}:{wid[:8]} ({tr.status}){t_flag}")
+                await track_list.append(ListItem(Label(label, markup=False), name=wid))
+        except NoMatches:
+            return
 
     def _refresh_header(self) -> None:
-        sess = self.state.active_session
-        trust = sanitize_terminal_text(sess.get("workspace_trust", "untrusted")).upper()
-        badge_trust = self.query_one("#badge-trust", Label)
-        badge_trust.update(trust)
-        badge_trust.set_classes("badge-clean" if trust == "TRUSTED" else "badge-tainted")
+        if not self.is_mounted:
+            return
+        try:
+            sess = self.state.active_session
+            trust = sanitize_terminal_text(sess.get("workspace_trust", "untrusted")).upper()
+            badge_trust = self.query_one("#badge-trust", Label)
+            badge_trust.update(trust)
+            badge_trust.set_classes("badge-clean" if trust == "TRUSTED" else "badge-tainted")
 
-        mode = sanitize_terminal_text(
-            self.state.active_run_mode or sess.get("mode", "plan")
-        ).upper()
-        badge_mode = self.query_one("#badge-mode", Label)
-        badge_mode.update(mode)
-        badge_mode.set_classes("badge-build" if mode == "BUILD" else "badge-plan")
+            mode = sanitize_terminal_text(
+                self.state.active_run_mode or sess.get("mode", "plan")
+            ).upper()
+            badge_mode = self.query_one("#badge-mode", Label)
+            badge_mode.update(mode)
+            badge_mode.set_classes("badge-build" if mode == "BUILD" else "badge-plan")
 
-        badge_taint = self.query_one("#badge-taint", Label)
-        if self.state.run_tainted:
-            badge_taint.update(f"TAINTED ({len(self.state.taint_ids)})")
-            badge_taint.set_classes("badge-tainted")
-        else:
-            badge_taint.update("CLEAN")
-            badge_taint.set_classes("badge-clean")
+            badge_taint = self.query_one("#badge-taint", Label)
+            if self.state.run_tainted:
+                badge_taint.update(f"TAINTED ({len(self.state.taint_ids)})")
+                badge_taint.set_classes("badge-tainted")
+            else:
+                badge_taint.update("CLEAN")
+                badge_taint.set_classes("badge-clean")
 
-        self.query_one("#badge-run", Label).update(
-            sanitize_terminal_text(self.state.active_run_status).upper()
-        )
-        self.query_one("#badge-telemetry", Label).update(
-            sanitize_terminal_text(self.state.format_telemetry_summary())
-        )
+            self.query_one("#badge-run", Label).update(
+                sanitize_terminal_text(self.state.active_run_status).upper()
+            )
+            self.query_one("#badge-telemetry", Label).update(
+                sanitize_terminal_text(self.state.format_telemetry_summary())
+            )
+        except NoMatches:
+            return
 
     def _set_status(self, text: str) -> None:
         self.state.status_line = sanitize_terminal_text(text)
-        self.query_one("#status-bar", Static).update(self.state.status_line)
+        if not self.is_mounted:
+            return
+        try:
+            self.query_one("#status-bar", Static).update(self.state.status_line)
+        except NoMatches:
+            return
 
     async def _ensure_worker_tab(self, worker_id: str, role: str) -> Static:
         safe_id = self._worker_dom_id(worker_id)

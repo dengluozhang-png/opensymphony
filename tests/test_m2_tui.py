@@ -433,7 +433,10 @@ async def test_tui_pilot_multi_track_stream_mode_toggle_and_handoff(
                 h_inp = tui.screen.query_one("#handoff-input", Input)
                 h_inp.value = "clean follow-up"
                 await h_inp.action_submit()
-                await pilot.pause(0.1)
+                for _ in range(40):
+                    if tui.state.active_session_id != old_sid and not tui.state.tracks:
+                        break
+                    await pilot.pause(0.05)
                 assert tui.state.active_session_id != old_sid
                 assert tui.state.active_session["workspace_trust"] == "untrusted"
                 assert tui.state.tracks == {}
