@@ -55,6 +55,9 @@ class RunRuntimeState:
 
 
 ShieldReviewerFn = Callable[[str, str, dict[str, Any]], Awaitable[tuple[str, list[dict[str, Any]]]]]
+ScoutFetchFn = Callable[
+    [str, frozenset[str] | None, int, float], Awaitable[ToolResult]
+]
 
 
 class ExecutionGate:
@@ -75,6 +78,7 @@ class ExecutionGate:
         extra_deny_globs: list[str] | None = None,
         net_guard: AsyncNetGuard | None = None,
         shield_reviewer: ShieldReviewerFn | None = None,
+        scout_runner: ScoutFetchFn | None = None,
     ) -> None:
         self.registry = registry
         self.storage = storage
@@ -88,6 +92,7 @@ class ExecutionGate:
         self._extra_deny_globs = extra_deny_globs or []
         self._net_guard = net_guard or AsyncNetGuard()
         self._shield_reviewer = shield_reviewer
+        self._scout_runner = scout_runner
         self._path_locks: dict[str, asyncio.Lock] = {}
         self._path_locks_guard = asyncio.Lock()
         self._path_guards: dict[str, WorkspacePathGuard] = {}
@@ -96,6 +101,12 @@ class ExecutionGate:
         # Wire authoritative registry and manual escalation hook into ApprovalManager.
         self.approvals.set_registry(self.registry)
         self.approvals.set_on_escalate(self._schedule_shield_review)
+
+    def set_shield_reviewer(self, reviewer: ShieldReviewerFn | None) -> None:
+        self._shield_reviewer = reviewer
+
+    def set_scout_runner(self, runner: ScoutFetchFn | None) -> None:
+        self._scout_runner = runner
 
     def _schedule_shield_review(
         self, approval_id: str, action_digest: str, params: dict[str, Any]
@@ -621,13 +632,34 @@ class ExecutionGate:
                     )
                     return ToolResult(status="denied", error=f"Blocked before execution: {reauth_err}")
 
-                cap = _mint_capability_token(
-                    tool_name=inv.tool_name, run_id=inv.run_id, worker_id=inv.worker_id
-                )
-                result = await asyncio.wait_for(
-                    tool._execute(cap, normalized_params, exec_ctx),
-                    timeout=manifest.timeout_s,
-                )
+                if (
+                    inv.tool_name == "web_fetch"
+                    and inv.trust_zone == "untrusted"
+                    and self._scout_runner is not None
+                    and target_url is not None
+                ):
+                    latest_tainted = bool(inv.taint_ids) or bool(run_state.tainted_ids)
+                    latest_priv = (
+                        inv.privileged_data_accessed or run_state.privileged_data_accessed
+                    )
+                    allowlist = inv.prompt_exact_urls if (latest_tainted or latest_priv) else None
+                    result = await asyncio.wait_for(
+                        self._scout_runner(
+                            target_url,
+                            allowlist,
+                            manifest.max_output_bytes,
+                            manifest.timeout_s,
+                        ),
+                        timeout=manifest.timeout_s + 6.0,
+                    )
+                else:
+                    cap = _mint_capability_token(
+                        tool_name=inv.tool_name, run_id=inv.run_id, worker_id=inv.worker_id
+                    )
+                    result = await asyncio.wait_for(
+                        tool._execute(cap, normalized_params, exec_ctx),
+                        timeout=manifest.timeout_s,
+                    )
         except TimeoutError:
             cancel_event.set()
             # Keep budget consumed on timeout to prevent free DoS retry loops.
