@@ -28,13 +28,13 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?i)(https?://[^/\s:@]+:)([^@\s/]+)(@)"),
     re.compile(
-        r"(?i)([\"']?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[\"']?\s*[=:]\s*[\"']?)([^\s\"',;}{]{8,})"
+        r"(?i)(?<![A-Z0-9_])([\"']?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[\"']?\s*[=:]\s*[\"']?)([^\s\"',;}{]{8,})"
     ),
 )
 
 _PARTIAL_SENSITIVE_TAIL_RE = re.compile(
     r"(?i)(?:Bearer\s+[A-Za-z0-9._~+/=-]*|sk-ant-[A-Za-z0-9_-]*|sk-[A-Za-z0-9_-]*|"
-    r"eyJ[A-Za-z0-9_.-]*|[\"']?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[\"']?\s*[=:]\s*[\"']?[^\s\"',;}{]*)$"
+    r"eyJ[A-Za-z0-9_.-]*|(?<![A-Z0-9_])[\"']?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[\"']?\s*[=:]\s*[\"']?[^\s\"',;}{]*)$"
 )
 
 
@@ -75,10 +75,12 @@ class SecretRegistry:
         if not secret or len(secret) < 8:
             return
         json_escaped = json.dumps(secret)[1:-1]
+        json_escaped_utf8 = json.dumps(secret, ensure_ascii=False)[1:-1]
         variants = {
             secret,
             quote(secret, safe=""),
             json_escaped,
+            json_escaped_utf8,
             base64.b64encode(secret.encode("utf-8")).decode("ascii"),
             base64.urlsafe_b64encode(secret.encode("utf-8")).decode("ascii"),
         }
@@ -155,9 +157,7 @@ class SecretRegistry:
                             clean_v, v_trunc = self.truncate_text(v, max_bytes=max_bytes)
                             if v_trunc:
                                 any_truncated = True
-                                out[clean_k] = clean_v
-                            else:
-                                out[clean_k] = clean_v
+                            out[clean_k] = clean_v
                         else:
                             clean_v = self.sanitize_value(
                                 v, max_bytes=max_bytes, _depth=_depth + 1, _seen=seen

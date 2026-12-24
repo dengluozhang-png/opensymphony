@@ -377,7 +377,7 @@ def _check_trusted_file_permissions(path: Path) -> None:
 
 def load_trusted_config(path: Path | None = None) -> SymphonyConfig:
     cfg_path = path or default_trusted_config_path()
-    if not cfg_path.exists():
+    if not os.path.lexists(cfg_path):
         return SymphonyConfig()
     _check_trusted_file_permissions(cfg_path)
     data = _safe_load_yaml(cfg_path)

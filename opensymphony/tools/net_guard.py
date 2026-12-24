@@ -234,6 +234,8 @@ def _decompress_chunk(
     encoding: str,
     decompressor: zlib._Decompress | None,
     max_remaining: int,
+    *,
+    is_first_chunk: bool = False,
 ) -> tuple[bytes, zlib._Decompress | None]:
     if decompressor is None:
         return raw_chunk, None
@@ -241,8 +243,8 @@ def _decompress_chunk(
         inflated = decompressor.decompress(raw_chunk, max_length=max_remaining)
         return inflated, decompressor
     except zlib.error as exc:
-        if encoding == "deflate":
-            # RFC 9110 uses zlib-wrapped deflate; fall back once to raw deflate for legacy servers.
+        if encoding == "deflate" and is_first_chunk:
+            # RFC 9110 uses zlib-wrapped deflate; fall back once on the first chunk for legacy raw deflate.
             raw_dec = zlib.decompressobj(-zlib.MAX_WBITS)
             try:
                 inflated = raw_dec.decompress(raw_chunk, max_length=max_remaining)
@@ -373,6 +375,7 @@ class AsyncNetGuard:
                         redirects=tuple(redirect_chain),
                     )
 
+                first_chunk = True
                 async for raw_chunk in resp.aiter_raw():
                     if time.monotonic() > deadline:
                         raise SSRFBlockedError("Fetch exceeded total timeout budget")
@@ -384,8 +387,13 @@ class AsyncNetGuard:
                     if decompressor is not None:
                         remaining_dec = self.max_decompressed_bytes - dec_total + 1
                         inflated, decompressor = _decompress_chunk(
-                            raw_chunk, encoding, decompressor, remaining_dec
+                            raw_chunk,
+                            encoding,
+                            decompressor,
+                            remaining_dec,
+                            is_first_chunk=first_chunk,
                         )
+                        first_chunk = False
                         dec_total += len(inflated)
                         if dec_total > self.max_decompressed_bytes or decompressor.unconsumed_tail:
                             raise SSRFBlockedError(

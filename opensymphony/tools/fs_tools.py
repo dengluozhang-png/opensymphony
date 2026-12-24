@@ -13,8 +13,58 @@ from .path_guard import PathGuardError, WorkspacePathGuard
 
 _MAX_FILES_SCANNED = 10_000
 _MAX_REGEX_LEN = 256
-# Reject obvious catastrophic nested quantifiers such as `(a+)+`, `(.*)*`, `(a{2,})+`.
-_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*{]")
+_BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*(\\[1-9]|\(\?P=)")
+
+
+def _unsafe_regex_reason(pattern: str) -> str | None:
+    """Reject common catastrophic-backtracking regex constructs for stdlib ``re``."""
+    if _BACKREF_RE.search(pattern):
+        return "backreferences are rejected for ReDoS safety"
+    in_class = False
+    escaped = False
+    # Stack frames: (has_inner_quantifier, has_alternation)
+    stack: list[list[bool]] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            if len(stack) >= 1:
+                return "nested groups are rejected for ReDoS safety"
+            stack.append([False, False])
+            i += 1
+            continue
+        if ch == ")" and stack:
+            has_inner_q, has_alt = stack.pop()
+            next_ch = pattern[i + 1] if i + 1 < n else ""
+            if next_ch in ("+", "*", "?", "{") and (has_inner_q or has_alt):
+                return "quantified group with inner quantifier or alternation risks ReDoS"
+            i += 1
+            continue
+        if stack:
+            if ch == "|":
+                stack[-1][1] = True
+            elif ch in ("+", "*", "{"):
+                stack[-1][0] = True
+        i += 1
+    return None
 
 
 def _require_str_path(params: dict[str, Any], *, default_dot: bool = False) -> tuple[str | None, str]:
@@ -266,10 +316,11 @@ class SearchCorpusTool(BaseTool):
                 return ToolResult(
                     status="error", error=f"Regex pattern exceeds max length ({_MAX_REGEX_LEN})"
                 )
-            if _NESTED_QUANTIFIER_RE.search(pattern):
+            reason = _unsafe_regex_reason(pattern)
+            if reason is not None:
                 return ToolResult(
                     status="guard_triggered",
-                    error="Regex pattern rejected: nested quantifiers risk ReDoS",
+                    error=f"Regex pattern rejected: {reason}",
                 )
 
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)

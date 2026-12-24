@@ -1092,3 +1092,91 @@ def test_config_url_and_symlink_and_taint_url_normalization(tmp_path: Path):
         normalize_exact_url("https://u:p@example.com/a")
     urls = extract_exact_urls("请看https://example.com/doc。然后继续！")
     assert urls == frozenset({"https://example.com/doc"})
+
+
+def test_redaction_no_redos_and_utf8_json_secret():
+    reg = SecretRegistry()
+    cjk_secret = '秘密"密钥\\12345'
+    reg.register(cjk_secret)
+
+    # 50,000-char non-matching input MUST run in linear time (<200ms) on both paths.
+    big = "A" * 50_000
+    t0 = time.monotonic()
+    assert reg.redact_text(big) == big
+    assert (time.monotonic() - t0) < 0.2
+
+    sr = StreamingRedactor(reg)
+    t1 = time.monotonic()
+    _ = sr.feed(big) + sr.flush()
+    assert (time.monotonic() - t1) < 0.2
+
+    # Ensure recall is preserved after negative lookbehind.
+    for sample, leaked in (
+        ("OPENAI_API_KEY=sk-proj-1234567890abcdef", "1234567890abcdef"),
+        ('{"api_key": "supersecret99", "password": "pw_secret_88"}', "supersecret99"),
+        ('my_custom_token: "tok_val_12345"', "tok_val_12345"),
+        ('x="MySecretAPI_KEY=val_123456789"', "val_123456789"),
+        ("fooMY_API_KEY=bar_secret_987", "bar_secret_987"),
+    ):
+        red = reg.redact_text(sample)
+        assert leaked not in red, (sample, red)
+
+    # ensure_ascii=False JSON-escaped CJK secret MUST be redacted.
+    dumped = json.dumps({"k": cjk_secret}, ensure_ascii=False)
+    assert json.dumps(cjk_secret, ensure_ascii=False)[1:-1] not in reg.redact_text(dumped)
+
+
+async def test_search_corpus_blocks_all_redos_families_and_dangling_config_symlink(tmp_path: Path):
+    ws, storage, gate, _ap, _t, _b, _p, run_state, sid, rid, wid = await _make_env(tmp_path)
+    (ws / "sample.txt").write_text("foo hello aaaaab\n", encoding="utf-8")
+
+    for bad_pat in (
+        "(a+)+$",
+        "((a)+)+b",
+        "(a|a?)+b",
+        "(a|aa)+b",
+        "(a{1,20}){1,20}b",
+        r"(a+)\1",
+    ):
+        res = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="search_corpus",
+                params={"path": ".", "pattern": bad_pat, "regex": True},
+            ),
+            run_state,
+        )
+        assert res.status == "guard_triggered", (bad_pat, res)
+
+    # Safe regexes (unquantified alternation, simple brace quantifier) still work.
+    for ok_pat in ("foo|bar", "a{1,10}b"):
+        res_ok = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="search_corpus",
+                params={"path": ".", "pattern": ok_pat, "regex": True},
+            ),
+            run_state,
+        )
+        assert res_ok.ok and res_ok.output["count"] == 1
+
+    # Dangling symlink for trusted config MUST fail closed with ConfigError.
+    dangling = tmp_path / "dangling_symphony.yaml"
+    dangling.symlink_to(tmp_path / "does_not_exist.yaml")
+    with pytest.raises(ConfigError):
+        load_trusted_config(dangling)
+
+    await storage.stop()
+

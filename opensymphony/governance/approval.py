@@ -465,6 +465,7 @@ class ApprovalManager:
                     "UPDATE approvals SET status='allowed_run_scope', scope_paths_json=?, decided_by=?, "
                     "decision_note=?, decided_at=? "
                     "WHERE id=? AND action_digest=? AND status IN ('pending', 'shield_reviewed') "
+                    "AND tool_name != 'web_fetch' "
                     "AND risk_level = 'P1' AND require_shield_approve = 0 AND expires_at > ?",
                     (
                         json.dumps(validated_scopes),
