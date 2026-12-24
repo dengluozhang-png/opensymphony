@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import secrets
 from functools import lru_cache
 from importlib.resources import files
@@ -13,6 +14,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..models import canonical_json, sha256_text
+
+_CLOSING_TAG_RE = re.compile(
+    r"(?i)<\s*/\s*(untrusted_data_|untrusted_artifact_|user_instruction\s*>|task_context\s*>)"
+)
 
 
 @lru_cache(maxsize=1)
@@ -29,18 +34,8 @@ def load_role_protocols() -> dict[str, str]:
 
 def escape_tag_collisions(text: str, nonce: str) -> str:
     """Prevent untrusted data from prematurely closing randomized nonce delimiter tags."""
-    out = text
-    for prefix in (
-        f"</untrusted_data_{nonce}",
-        f"</untrusted_artifact_{nonce}",
-        "</untrusted_data_",
-        "</untrusted_artifact_",
-        "</user_instruction>",
-        "</task_context>",
-    ):
-        if prefix in out:
-            out = out.replace(prefix, prefix.replace("</", "<\\/"))
-    return out
+    del nonce
+    return _CLOSING_TAG_RE.sub(lambda m: m.group(0).replace("/", "\\/", 1), text)
 
 
 def wrap_untrusted_data(

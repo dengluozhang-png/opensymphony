@@ -103,6 +103,20 @@ def _fetch_events_page(
     return storage.read(_q)
 
 
+async def _drain_to_end(
+    storage: StorageEngine, run_id: str, cursor_seq: int
+) -> AsyncIterator[tuple[int, str]]:
+    while True:
+        page = await _fetch_events_page(storage, run_id, cursor_seq, CATCHUP_PAGE_SIZE)
+        if not page:
+            return
+        for ev in page:
+            cursor_seq = ev.seq
+            yield cursor_seq, format_sse_frame(ev)
+        if len(page) < CATCHUP_PAGE_SIZE:
+            return
+
+
 async def stream_run_events(
     *,
     storage: StorageEngine,
@@ -148,11 +162,14 @@ async def stream_run_events(
                     continue
                 break
 
-        # Check if Run is already terminal with no further events to send.
+        # Check if Run became terminal between CATCHUP page read and now; drain ALL tail pages.
         row = await storage.read(
             lambda c: c.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
         )
         if row is not None and row["status"] in TERMINAL_RUN_STATUSES:
+            async for new_cursor, frame in _drain_to_end(storage, run_id, cursor_seq):
+                cursor_seq = new_cursor
+                yield frame
             return
 
         # Phase 2: LIVE
@@ -168,11 +185,9 @@ async def stream_run_events(
                     lambda c: c.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
                 )
                 if row is not None and row["status"] in TERMINAL_RUN_STATUSES:
-                    # Drain any remaining DB events committed before terminal status.
-                    tail = await _fetch_events_page(storage, run_id, cursor_seq, CATCHUP_PAGE_SIZE)
-                    for tev in tail:
-                        yield format_sse_frame(tev)
-                        cursor_seq = tev.seq
+                    async for new_cursor, frame in _drain_to_end(storage, run_id, cursor_seq):
+                        cursor_seq = new_cursor
+                        yield frame
                     return
                 yield ": heartbeat\n\n"
                 continue

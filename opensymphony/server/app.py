@@ -129,17 +129,17 @@ def _build_allowed_hosts(server_cfg: ServerConfig, is_loopback: bool) -> frozens
     return frozenset(hosts)
 
 
-def _host_allowed(raw_host: str, allowed_hosts: frozenset[str], is_loopback: bool) -> bool:
+def _host_allowed(
+    raw_host: str, allowed_hosts: frozenset[str], is_loopback: bool, bound_port: int
+) -> bool:
     host = raw_host.strip().lower()
     if not host:
         return False
     if host in allowed_hosts:
         return True
-    if is_loopback:
-        # Allow ephemeral loopback ports like 127.0.0.1:54321 or localhost:54321.
+    if is_loopback and bound_port == 0:
         if host.startswith("[::1]:"):
-            port_part = host[6:]
-            return port_part.isdigit()
+            return host[6:].isdigit()
         if ":" in host:
             name_part, port_part = host.rsplit(":", 1)
             return name_part in ("127.0.0.1", "localhost") and port_part.isdigit()
@@ -173,6 +173,7 @@ def create_app(
     if allowed_hosts:
         eff_allowed = eff_allowed | frozenset(h.strip().lower() for h in allowed_hosts)
     max_body = server_cfg.max_request_body_bytes
+    bound_port = server_cfg.port
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -190,7 +191,7 @@ def create_app(
     async def security_middleware(request: Request, call_next: Any):
         # 1. Host header validation (DNS rebinding guard).
         raw_host = request.headers.get("host", "")
-        if not _host_allowed(raw_host, eff_allowed, is_loopback):
+        if not _host_allowed(raw_host, eff_allowed, is_loopback, bound_port):
             return JSONResponse(status_code=403, content={"detail": "Forbidden Host header"})
 
         # 2. CSRF / cross-origin guard (no CORS enabled by default).
@@ -222,7 +223,7 @@ def create_app(
         else:
             request.state.principal = Principal(id="health", origin="local_token")
 
-        # 5. Enforce body size cap and JSON Content-Type for mutating requests.
+        # 5. Enforce streaming body size cap (handles chunked bodies) & JSON Content-Type.
         if request.method in ("POST", "PATCH", "PUT"):
             cl = request.headers.get("content-length")
             if cl is not None:
@@ -233,11 +234,19 @@ def create_app(
                         )
                 except ValueError:
                     return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length"})
-            body_bytes = await request.body()
-            if len(body_bytes) > max_body:
-                return JSONResponse(
-                    status_code=413, content={"detail": "Request body exceeds limit"}
-                )
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_body:
+                    return JSONResponse(
+                        status_code=413, content={"detail": "Request body exceeds limit"}
+                    )
+                chunks.append(chunk)
+            body_bytes = b"".join(chunks)
+            request._body = body_bytes  # Cache so downstream route handlers can read normally.
             if body_bytes:
                 ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if ctype != "application/json":

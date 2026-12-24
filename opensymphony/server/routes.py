@@ -237,6 +237,9 @@ async def get_run_events(run_id: str, request: Request) -> StreamingResponse:
         if last_event_id < 0:
             raise HTTPException(status_code=400, detail="Last-Event-ID must be non-negative")
 
+    if eng.broker.subscriber_count(run_id) >= eng.config.server.max_sse_subscribers_per_run:
+        raise HTTPException(status_code=429, detail="Too many SSE subscribers for this run")
+
     gen = stream_run_events(
         storage=eng.storage,
         broker=eng.broker,

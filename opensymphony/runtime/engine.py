@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ from ..models import Principal, RunMode, WorkspaceTrust, canonical_json
 from ..storage.db import StorageEngine
 from ..utils.pathsafe import is_within
 from .dag import DAGNodeSpec, DAGValidationError, execute_dag, validate_and_layer_dag
-from .prefix import PrefixBuilder
+from .prefix import PrefixBuilder, wrap_untrusted_data
 from .scout_runner import ScoutSubprocessRunner
 from .worker import run_isolated_judge, run_worker_loop
 
@@ -58,6 +59,7 @@ class SymphonyEngine:
         self,
         config: SymphonyConfig,
         *,
+        config_path: Path | None = None,
         strict_startup: bool = False,
         llm_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
         scout_runner: ScoutSubprocessRunner | None = None,
@@ -67,7 +69,7 @@ class SymphonyEngine:
         self.strict_startup = strict_startup
         self.state_dir = config.resolved_state_dir()
         self.db_path = self.state_dir / "symphony.db"
-        self.config_path = default_trusted_config_path()
+        self.config_path = (config_path or default_trusted_config_path()).resolve()
 
         from ..server.sse import EventBroker
 
@@ -111,6 +113,8 @@ class SymphonyEngine:
         self._active_runs: dict[str, RunRuntimeState] = {}
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_active_run: dict[str, str] = {}
+        self._deleting_sessions: set[str] = set()
+        self._run_timestamps: deque[float] = deque()
         self._run_lock = asyncio.Lock()
         self._started = False
 
@@ -179,7 +183,7 @@ class SymphonyEngine:
     ) -> tuple[Path, WorkspaceTrust]:
         if not raw_root or not raw_root.strip():
             raise EngineError("workspace_root is required", 400)
-        expanded = Path(os.path.expandvars(os.path.expanduser(raw_root))).resolve()
+        expanded = Path(os.path.expanduser(raw_root)).resolve()
         if not expanded.exists() or not expanded.is_dir():
             raise EngineError(f"workspace_root does not exist or is not a directory: {raw_root!r}", 400)
 
@@ -230,11 +234,13 @@ class SymphonyEngine:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         resolved_ws, eff_trust = self._validate_workspace_root(workspace_root, workspace_trust)
-        # Validate project-level config if present (cannot relax security or override judges).
+        # Validate and apply project-level config (can only tighten deny_globs, never relax security).
         try:
-            _merged, _proj = load_and_merge_project_config(self.config, resolved_ws)
+            _merged, proj = load_and_merge_project_config(self.config, resolved_ws)
         except Exception as exc:
             raise EngineError(f"Invalid workspace config: {exc}", 400) from exc
+        if proj.extra_deny_globs:
+            self.gate.set_workspace_deny_globs(resolved_ws, proj.extra_deny_globs)
         sid = await self.storage.create_session_row(
             str(resolved_ws), eff_trust, mode, metadata=metadata
         )
@@ -300,25 +306,27 @@ class SymphonyEngine:
         ]
 
     async def set_session_mode(self, session_id: str, mode: RunMode) -> dict[str, Any]:
-        sess = await self.get_session(session_id)
-        now = time.time()
-        await self.storage.write_tx(
-            lambda c: c.execute(
-                "UPDATE sessions SET mode=?, updated_at=? WHERE id=?", (mode, now, session_id)
+        async with self._run_lock:
+            sess = await self.get_session(session_id)
+            now = time.time()
+            await self.storage.write_tx(
+                lambda c: c.execute(
+                    "UPDATE sessions SET mode=?, updated_at=? WHERE id=?", (mode, now, session_id)
+                )
             )
-        )
-        # Monotonic tightening: build -> plan takes effect IMMEDIATELY on any in-flight Run.
-        # plan -> build NEVER hot-escalates an in-flight plan Run.
-        if mode == "plan":
-            async with self._run_lock:
+            # Monotonic tightening: build -> plan takes effect IMMEDIATELY on any in-flight Run.
+            # plan -> build NEVER hot-escalates an in-flight plan Run.
+            rs: RunRuntimeState | None = None
+            if mode == "plan":
                 active_rid = self._session_active_run.get(session_id)
                 rs = self._active_runs.get(active_rid) if active_rid else None
-            if rs is not None:
-                rs.effective_mode = "plan"
-                await self.approvals.revoke_run_scopes(rs.run_id)
-                await self.storage.emit_events(
-                    [(rs.run_id, "", "run.mode_downgraded", {"mode": "plan"})]
-                )
+                if rs is not None:
+                    rs.effective_mode = "plan"
+        if rs is not None:
+            await self.approvals.revoke_run_scopes(rs.run_id)
+            await self.storage.emit_events(
+                [(rs.run_id, "", "run.mode_downgraded", {"mode": "plan"})]
+            )
         sess["mode"] = mode
         sess["updated_at"] = now
         return sess
@@ -326,14 +334,19 @@ class SymphonyEngine:
     async def delete_session(self, session_id: str) -> dict[str, Any]:
         await self.get_session(session_id)
         async with self._run_lock:
+            self._deleting_sessions.add(session_id)
             active_rid = self._session_active_run.get(session_id)
-        if active_rid:
-            await self.cancel_run(active_rid)
-        await self.storage.write_tx(
-            lambda c: c.execute("DELETE FROM sessions WHERE id=?", (session_id,))
-        )
-        await self.budget.cleanup_session(session_id)
-        return {"deleted": True, "session_id": session_id}
+        try:
+            if active_rid:
+                await self.cancel_run(active_rid)
+            await self.storage.write_tx(
+                lambda c: c.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            )
+            await self.budget.cleanup_session(session_id)
+            return {"deleted": True, "session_id": session_id}
+        finally:
+            async with self._run_lock:
+                self._deleting_sessions.discard(session_id)
 
     async def handoff_clean(
         self,
@@ -379,7 +392,6 @@ class SymphonyEngine:
         fail_fast: bool = False,
         method_cards: list[str] | None = None,
     ) -> dict[str, Any]:
-        sess = await self.get_session(session_id)
         for card_id in method_cards or []:
             if not _METHOD_CARD_ID_RE.match(card_id):
                 raise EngineError(f"Invalid method_card id: {card_id!r}", 400)
@@ -399,12 +411,12 @@ class SymphonyEngine:
             if m and role is None:
                 entry_role = m.group(1)
                 clean_prompt = m.group(2)
-            # Fail-closed check if provider is unconfigured before launching run.
-            if entry_role in self.config.roles:
-                try:
-                    self.router._ensure_role_configured(entry_role, self.config.roles[entry_role])
-                except ProviderNotConfiguredError as exc:
-                    raise EngineError(str(exc), 503) from exc
+            if entry_role not in self.config.roles:
+                raise EngineError(f"Unknown or unconfigured role: {entry_role!r}", 400)
+            try:
+                self.router._ensure_role_configured(entry_role, self.config.roles[entry_role])
+            except ProviderNotConfiguredError as exc:
+                raise EngineError(str(exc), 503) from exc
         elif kind == "dag":
             try:
                 validate_and_layer_dag(nodes)
@@ -412,6 +424,8 @@ class SymphonyEngine:
                 raise EngineError(str(exc), 400) from exc
             entry_role = nodes[0].role
             for n in nodes:
+                if n.role not in self.config.roles:
+                    raise EngineError(f"Unknown or unconfigured role: {n.role!r}", 400)
                 try:
                     self.router._ensure_role_configured(n.role, self.config.roles[n.role])
                 except ProviderNotConfiguredError as exc:
@@ -419,8 +433,17 @@ class SymphonyEngine:
         else:
             raise EngineError(f"Unsupported run kind: {kind!r}", 400)
 
-        # Serialize all in-flight Runs per Session (plan or build) -> 409 Conflict.
+        # Serialize all in-flight Runs per Session (plan or build) and snapshot session inside lock.
         async with self._run_lock:
+            if session_id in self._deleting_sessions:
+                raise EngineError(f"Session {session_id!r} is being deleted", 409)
+            sess = await self.get_session(session_id)
+            now_mono = time.monotonic()
+            cutoff = now_mono - 60.0
+            while self._run_timestamps and self._run_timestamps[0] < cutoff:
+                self._run_timestamps.popleft()
+            if len(self._run_timestamps) >= self.config.server.run_rate_limit_per_minute:
+                raise EngineError("run_rate_limit_per_minute exceeded", 429)
             if len(self._active_runs) >= self.config.server.max_concurrent_runs:
                 raise EngineError("Server max_concurrent_runs reached", 429)
             existing = self._session_active_run.get(session_id)
@@ -445,7 +468,16 @@ class SymphonyEngine:
                 content_obj = json.loads(mr["content_json"])
                 txt = content_obj.get("text", "") if isinstance(content_obj, dict) else str(content_obj)
                 if mr["role"] in ("user", "assistant") and isinstance(txt, str):
-                    prior_messages.append({"role": mr["role"], "content": txt})
+                    msg_text = (
+                        wrap_untrusted_data(
+                            txt,
+                            source=f"session_history:{mr['role']}",
+                            taint_id=",".join(sorted(t_list)),
+                        )
+                        if t_list
+                        else txt
+                    )
+                    prior_messages.append({"role": mr["role"], "content": msg_text})
 
             priv_flag = bool(sess["privileged_data_accessed"])
             mode_snapshot: RunMode = sess["mode"]
@@ -460,7 +492,11 @@ class SymphonyEngine:
             )
             if kind == "single":
                 await self.storage.append_session_message(
-                    session_id, "user", {"text": clean_prompt}, run_id=rid
+                    session_id,
+                    "user",
+                    {"text": clean_prompt},
+                    run_id=rid,
+                    taint_ids=inherited_taints,
                 )
             run_state = RunRuntimeState(
                 run_id=rid,
@@ -473,6 +509,24 @@ class SymphonyEngine:
             )
             self._active_runs[rid] = run_state
             self._session_active_run[session_id] = rid
+            self._run_timestamps.append(now_mono)
+
+            await self.storage.emit_events(
+                [
+                    (
+                        rid,
+                        "",
+                        "run.started",
+                        {
+                            "session_id": session_id,
+                            "mode": mode_snapshot,
+                            "kind": kind,
+                            "entry_role": entry_role,
+                            "tainted": bool(inherited_taints),
+                        },
+                    )
+                ]
+            )
 
             prompt_urls = (
                 extract_exact_urls(clean_prompt)
@@ -494,22 +548,6 @@ class SymphonyEngine:
             )
             self._active_tasks[rid] = task
 
-        await self.storage.emit_events(
-            [
-                (
-                    rid,
-                    "",
-                    "run.started",
-                    {
-                        "session_id": session_id,
-                        "mode": mode_snapshot,
-                        "kind": kind,
-                        "entry_role": entry_role,
-                        "tainted": bool(inherited_taints),
-                    },
-                )
-            ]
-        )
         return await self.get_run(rid)
 
     async def _execute_run_task(
@@ -551,21 +589,36 @@ class SymphonyEngine:
                 )
                 final_taints = frozenset(run_state.tainted_ids) | frozenset(out_taints)
             else:
+                collected_priv = run_state.privileged_data_accessed
+
                 async def _exec_node(
                     spec: DAGNodeSpec,
                     task_ctx: str,
                     untrusted_blocks: list[str],
                     merged_taints: frozenset[str],
                 ) -> tuple[str, frozenset[str]]:
+                    nonlocal collected_priv
                     rcfg = self.config.roles[spec.role]
                     wid = f"w_{spec.id}_{uuid.uuid4().hex[:6]}"
+                    # Per-node isolated RunRuntimeState prevents sibling taint/privileged leakage,
+                    # while delegating live cancellation & build->plan downgrade to parent run_state.
+                    node_state = RunRuntimeState(
+                        run_id=run_state.run_id,
+                        session_id=run_state.session_id,
+                        workspace_root=run_state.workspace_root,
+                        workspace_trust=run_state.workspace_trust,
+                        effective_mode=run_state.current_mode(),
+                        tainted_ids=set(merged_taints),
+                        privileged_data_accessed=run_state.privileged_data_accessed,
+                        parent=run_state,
+                    )
                     out, nt, _ph = await run_worker_loop(
                         worker_id=wid,
                         role_name=spec.role,
                         role_cfg=rcfg,
                         user_instruction=spec.prompt,
                         principal=principal,
-                        run_state=run_state,
+                        run_state=node_state,
                         storage=self.storage,
                         router=self.router,
                         gate=self.gate,
@@ -576,19 +629,24 @@ class SymphonyEngine:
                         initial_taint_ids=merged_taints,
                         prompt_exact_urls=extract_exact_urls(spec.prompt),
                     )
-                    return out, nt
+                    if node_state.privileged_data_accessed:
+                        collected_priv = True
+                    return out, frozenset(node_state.tainted_ids) | frozenset(nt)
 
                 dag_results = await execute_dag(nodes, _exec_node, fail_fast=fail_fast)
+                if collected_priv:
+                    run_state.privileged_data_accessed = True
                 failed = [r for r in dag_results.values() if r.status != "completed"]
                 if failed:
                     raise RuntimeError(f"DAG node(s) failed: {[f.node_id for f in failed]}")
                 out_text = "\n\n".join(
                     f"[{nid}]\n{r.output_text}" for nid, r in dag_results.items()
                 )
-                final_taints = set(run_state.tainted_ids)
+                merged_final = set(run_state.tainted_ids)
                 for r in dag_results.values():
-                    final_taints.update(r.taint_ids)
-                final_taints = frozenset(final_taints)
+                    merged_final.update(r.taint_ids)
+                run_state.tainted_ids.update(merged_final)
+                final_taints = frozenset(merged_final)
 
             now = time.time()
             safe_out = self.storage.sanitize_text(out_text)

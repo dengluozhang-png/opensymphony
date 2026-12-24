@@ -20,6 +20,7 @@ from .prefix import (
     format_user_envelope,
     parse_judge_verdict,
     wrap_untrusted_artifact,
+    wrap_untrusted_data,
 )
 
 DELTA_COALESCE_INTERVAL_S = 0.075
@@ -159,7 +160,7 @@ async def run_worker_loop(
     final_text = ""
     try:
         for _turn in range(turns_limit):
-            if run_state.cancelled:
+            if run_state.is_cancelled():
                 raise asyncio.CancelledError("Run cancelled")
 
             coalescer = StreamingDeltaCoalescer(
@@ -224,7 +225,7 @@ async def run_worker_loop(
             )
 
             for tc in resp.tool_calls:
-                if run_state.cancelled:
+                if run_state.is_cancelled():
                     raise asyncio.CancelledError("Run cancelled")
                 combined_taints = frozenset(worker_taints) | frozenset(run_state.tainted_ids)
                 inv = ToolInvocation(
@@ -275,6 +276,12 @@ async def run_worker_loop(
                     else {"status": tool_res.status, "error": tool_res.error}
                 )
                 tool_str = canonical_json(tool_payload)
+                if new_tids:
+                    tool_str = wrap_untrusted_data(
+                        tool_str,
+                        source=f"tool:{tc.name}",
+                        taint_id=",".join(sorted(new_tids)),
+                    )
                 messages.append(
                     {
                         "role": "tool",

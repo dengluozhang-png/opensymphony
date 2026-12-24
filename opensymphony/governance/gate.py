@@ -52,6 +52,15 @@ class RunRuntimeState:
     tainted_ids: set[str] = field(default_factory=set)
     privileged_data_accessed: bool = False
     worker_statuses: dict[str, str] = field(default_factory=dict)
+    parent: RunRuntimeState | None = None
+
+    def is_cancelled(self) -> bool:
+        return self.cancelled or (self.parent is not None and self.parent.is_cancelled())
+
+    def current_mode(self) -> RunMode:
+        if self.parent is not None and self.parent.current_mode() == "plan":
+            return "plan"
+        return self.effective_mode
 
 
 ShieldReviewerFn = Callable[[str, str, dict[str, Any]], Awaitable[tuple[str, list[dict[str, Any]]]]]
@@ -122,13 +131,24 @@ class ExecutionGate:
         while self._bg_tasks:
             await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
 
+    def set_workspace_deny_globs(
+        self, workspace_root: str | Path, extra_globs: list[str]
+    ) -> None:
+        key = str(Path(workspace_root).resolve())
+        merged = list(dict.fromkeys([*self._extra_deny_globs, *extra_globs]))
+        if not hasattr(self, "_workspace_deny_globs"):
+            self._workspace_deny_globs: dict[str, list[str]] = {}
+        self._workspace_deny_globs[key] = merged
+        self._path_guards.pop(key, None)
+
     def get_path_guard(self, workspace_root: str | Path) -> WorkspacePathGuard:
         key = str(Path(workspace_root).resolve())
         guard = self._path_guards.get(key)
         if guard is None:
+            ws_globs = getattr(self, "_workspace_deny_globs", {}).get(key, self._extra_deny_globs)
             guard = WorkspacePathGuard(
                 key,
-                extra_deny_globs=self._extra_deny_globs,
+                extra_deny_globs=ws_globs,
                 forbidden_roots=self._forbidden_roots,
             )
             self._path_guards[key] = guard
@@ -215,9 +235,10 @@ class ExecutionGate:
     ) -> str | None:
         """Re-check cancellation, mode downgrade, and late taints immediately before tool execution."""
         w_status = run_state.worker_statuses.get(inv.worker_id, "running")
-        if run_state.cancelled or w_status in ("suspended", "cancelled", "failed", "completed"):
+        if run_state.is_cancelled() or w_status in ("suspended", "cancelled", "failed", "completed"):
             return f"run_cancelled_or_worker_{w_status}"
-        if run_state.effective_mode == "plan":
+        live_mode = run_state.current_mode()
+        if live_mode == "plan":
             await self.approvals.revoke_run_scopes(inv.run_id)
 
         latest_taints = frozenset(inv.taint_ids) | frozenset(run_state.tainted_ids)
@@ -226,13 +247,13 @@ class ExecutionGate:
             privileged_data_accessed=inv.privileged_data_accessed or run_state.privileged_data_accessed,
             side_effect=side_effect,
             effective_risk=effective_risk,
-            mode=run_state.effective_mode,
+            mode=live_mode,
             target_url=target_url,
             prompt_exact_urls=inv.prompt_exact_urls,
             taint_escalation_enabled=self.gov_cfg.taint_escalation,
         )
         if rechecked == "DENY":
-            return f"policy_downgraded_to_deny(mode={run_state.effective_mode},tainted={bool(latest_taints)})"
+            return f"policy_downgraded_to_deny(mode={live_mode},tainted={bool(latest_taints)})"
         if rechecked == "SHIELD_THEN_ASK" and not had_shield_approval:
             return "late_taint_requires_shield_approval"
         return None
@@ -242,7 +263,7 @@ class ExecutionGate:
 
         # Step 1: Fast in-memory run/worker lifecycle check.
         w_status = run_state.worker_statuses.get(inv.worker_id, "running")
-        if run_state.cancelled or w_status in ("suspended", "cancelled", "failed", "completed"):
+        if run_state.is_cancelled() or w_status in ("suspended", "cancelled", "failed", "completed"):
             return ToolResult(
                 status="denied",
                 error=f"Invocation denied: run cancelled or worker status={w_status}",
@@ -413,12 +434,13 @@ class ExecutionGate:
         is_tainted = bool(combined_taints)
         priv_accessed = inv.privileged_data_accessed or run_state.privileged_data_accessed
 
+        live_mode = run_state.current_mode()
         policy_action = decide_policy(
             tainted=is_tainted,
             privileged_data_accessed=priv_accessed,
             side_effect=manifest.side_effect,
             effective_risk=effective_risk,
-            mode=run_state.effective_mode,
+            mode=live_mode,
             target_url=target_url,
             prompt_exact_urls=inv.prompt_exact_urls,
             taint_escalation_enabled=self.gov_cfg.taint_escalation,
@@ -445,7 +467,7 @@ class ExecutionGate:
                 status="denied", error=f"Denied by policy precedent {prec.id}: {prec.reasoning}"
             )
 
-        if run_state.effective_mode == "plan":
+        if live_mode == "plan":
             await self.approvals.revoke_run_scopes(inv.run_id)
 
         if (
@@ -453,7 +475,7 @@ class ExecutionGate:
             and is_tainted
             and effective_risk == "P1"
             and manifest.side_effect == "local_write"
-            and run_state.effective_mode == "build"
+            and live_mode == "build"
             and primary_rel_path
             and await self.approvals.has_run_scope_for_path(inv.run_id, primary_rel_path)
         ):
@@ -474,7 +496,7 @@ class ExecutionGate:
                 status="denied",
                 error=(
                     f"Policy denied {inv.tool_name} "
-                    f"(risk={effective_risk}, mode={run_state.effective_mode}, tainted={is_tainted})"
+                    f"(risk={effective_risk}, mode={live_mode}, tainted={is_tainted})"
                 ),
             )
 

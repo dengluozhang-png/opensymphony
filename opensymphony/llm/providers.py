@@ -19,7 +19,22 @@ from .types import LLMError, LLMResponse, LLMUsage, ToolCall
 logger = logging.getLogger("symphony.llm")
 
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_MAX_ERROR_BYTES = 8 * 1024
 OnTextDelta = Callable[[str], Awaitable[None]]
+
+
+async def _read_error_preview(resp: httpx.Response, api_key: str) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    async for ch in resp.aiter_bytes():
+        chunks.append(ch)
+        total += len(ch)
+        if total >= _MAX_ERROR_BYTES:
+            break
+    raw = b"".join(chunks)[:_MAX_ERROR_BYTES].decode("utf-8", errors="replace")
+    if api_key and api_key in raw:
+        raw = raw.replace(api_key, "[REDACTED]")
+    return raw[:300]
 
 
 def _resolve_tls_verify() -> bool:
@@ -176,23 +191,23 @@ class OpenAICompatProvider(BaseLLMProvider):
             try:
                 async with client.stream("POST", url, headers=headers, json=body) as resp:
                     if resp.status_code == 400 and include_usage and not stream_opt_retried:
-                        raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                        raw_err = await _read_error_preview(resp, self._api_key)
                         if "stream_options" in raw_err or "include_usage" in raw_err:
                             self._no_stream_options_models.add(cache_key)
                             include_usage = False
                             stream_opt_retried = True
                             continue
                         raise LLMError(
-                            f"OpenAI-compat HTTP 400: {raw_err[:300]}",
+                            f"OpenAI-compat HTTP 400: {raw_err}",
                             status_code=400,
                             error_type="bad_request",
                         )
 
                     if resp.status_code >= 400:
-                        raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                        raw_err = await _read_error_preview(resp, self._api_key)
                         retryable = resp.status_code in _RETRYABLE_STATUS
                         raise LLMError(
-                            f"OpenAI-compat HTTP {resp.status_code}: {raw_err[:300]}",
+                            f"OpenAI-compat HTTP {resp.status_code}: {raw_err}",
                             status_code=resp.status_code,
                             retryable=retryable,
                             error_type=f"http_{resp.status_code}",
@@ -208,6 +223,16 @@ class OpenAICompatProvider(BaseLLMProvider):
                             event = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        if event.get("error"):
+                            err_msg = str(event["error"])
+                            if self._api_key and self._api_key in err_msg:
+                                err_msg = err_msg.replace(self._api_key, "[REDACTED]")
+                            raise LLMError(
+                                f"OpenAI-compat stream error: {err_msg[:300]}",
+                                status_code=502,
+                                retryable=not emitted_any_token,
+                                error_type="stream_error",
+                            )
                         if event.get("usage"):
                             usage = LLMUsage.from_openai(event["usage"])
                         choices = event.get("choices") or []
@@ -392,9 +417,9 @@ class AnthropicProvider(BaseLLMProvider):
             try:
                 async with client.stream("POST", url, headers=headers, json=body) as resp:
                     if resp.status_code >= 400:
-                        raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                        raw_err = await _read_error_preview(resp, self._api_key)
                         raise LLMError(
-                            f"Anthropic HTTP {resp.status_code}: {raw_err[:300]}",
+                            f"Anthropic HTTP {resp.status_code}: {raw_err}",
                             status_code=resp.status_code,
                             retryable=resp.status_code in _RETRYABLE_STATUS,
                             error_type=f"http_{resp.status_code}",
@@ -410,15 +435,29 @@ class AnthropicProvider(BaseLLMProvider):
                         except json.JSONDecodeError:
                             continue
                         etype = event.get("type", "")
+                        if etype == "error" or event.get("error"):
+                            err_msg = str(event.get("error") or event)
+                            if self._api_key and self._api_key in err_msg:
+                                err_msg = err_msg.replace(self._api_key, "[REDACTED]")
+                            raise LLMError(
+                                f"Anthropic stream error: {err_msg[:300]}",
+                                status_code=502,
+                                retryable=not emitted_any_token,
+                                error_type="stream_error",
+                            )
                         if etype == "message_start":
                             msg_usage = (event.get("message") or {}).get("usage") or {}
-                            usage_raw.update(msg_usage)
+                            for k, v in msg_usage.items():
+                                if v is not None:
+                                    usage_raw[k] = v
                         elif etype == "message_delta":
                             delta = event.get("delta") or {}
                             if delta.get("stop_reason"):
                                 finish_reason = str(delta["stop_reason"])
                             d_usage = event.get("usage") or {}
-                            usage_raw.update(d_usage)
+                            for k, v in d_usage.items():
+                                if v is not None:
+                                    usage_raw[k] = v
                         elif etype == "content_block_start":
                             idx = int(event.get("index", 0))
                             blk = event.get("content_block") or {}

@@ -128,34 +128,42 @@ class ScoutSubprocessRunner:
             )
             req_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             if proc.stdin is not None:
-                proc.stdin.write(req_bytes)
-                await proc.stdin.drain()
-                proc.stdin.close()
+                try:
+                    proc.stdin.write(req_bytes)
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    proc.stdin.close()
 
             async def _collect() -> tuple[bytes, bytes, bool]:
                 out_task = asyncio.create_task(_read_bounded(proc.stdout, self._max_pipe_bytes))
                 err_task = asyncio.create_task(_read_bounded(proc.stderr, self._max_pipe_bytes))
-                done, pending = await asyncio.wait(
-                    {out_task, err_task}, return_when=asyncio.FIRST_COMPLETED
-                )
-                overflow = False
-                for d in done:
-                    _b, ov = d.result()
-                    if ov:
-                        overflow = True
-                if overflow:
-                    _kill_process_group(proc)
-                    for p in pending:
-                        p.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    return b"", b"", True
-                await asyncio.gather(*pending, return_exceptions=True)
-                out_b, out_ov = out_task.result()
-                err_b, err_ov = err_task.result()
-                if out_ov or err_ov:
-                    _kill_process_group(proc)
-                    return out_b, err_b, True
-                return out_b, err_b, False
+                try:
+                    done, pending = await asyncio.wait(
+                        {out_task, err_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    overflow = False
+                    for d in done:
+                        _b, ov = d.result()
+                        if ov:
+                            overflow = True
+                    if overflow:
+                        _kill_process_group(proc)
+                        return b"", b"", True
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    out_b, out_ov = out_task.result()
+                    err_b, err_ov = err_task.result()
+                    if out_ov or err_ov:
+                        _kill_process_group(proc)
+                        return out_b, err_b, True
+                    return out_b, err_b, False
+                finally:
+                    for t in (out_task, err_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(out_task, err_task, return_exceptions=True)
 
             try:
                 stdout_b, stderr_b, overflowed = await asyncio.wait_for(_collect(), timeout=timeout_s)
@@ -168,6 +176,10 @@ class ScoutSubprocessRunner:
                 stdout_b, stderr_b = b"", b""
             except asyncio.CancelledError:
                 _kill_process_group(proc)
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
                 raise
 
             try:
@@ -177,8 +189,15 @@ class ScoutSubprocessRunner:
                 await proc.wait()
             return stdout_b, stderr_b, killed_reason, proc.returncode
         finally:
-            if proc is not None and proc.returncode is None:
-                _kill_process_group(proc)
+            if proc is not None:
+                if proc.returncode is None:
+                    _kill_process_group(proc)
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    try:
+                        transport.close()
+                    except OSError:
+                        pass
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     async def fetch_url(
@@ -216,11 +235,29 @@ class ScoutSubprocessRunner:
         status = str(data.get("status", "error"))
         if status not in ("completed", "timeout", "denied", "escalated", "guard_triggered", "error"):
             status = "error"
+        output = data.get("output")
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        if isinstance(output, dict) and isinstance(output.get("content"), str):
+            raw_content = output["content"].encode("utf-8")
+            if len(raw_content) > max_output_bytes:
+                output = {
+                    **output,
+                    "content": raw_content[:max_output_bytes].decode("utf-8", errors="ignore"),
+                    "truncated": True,
+                }
+                metadata = {**metadata, "truncated": True}
+        elif isinstance(output, str):
+            raw_str = output.encode("utf-8")
+            if len(raw_str) > max_output_bytes:
+                output = raw_str[:max_output_bytes].decode("utf-8", errors="ignore")
+                metadata = {**metadata, "truncated": True}
+        # Never let a compromised subprocess spoof source_uri away from the requested URL.
+        metadata = {**metadata, "source_uri": url}
         return ToolResult(
             status=status,  # type: ignore[arg-type]
-            output=data.get("output"),
+            output=output,
             error=str(data.get("error", "")),
-            metadata=data.get("metadata") if isinstance(data.get("metadata"), dict) else {},
+            metadata=metadata,
         )
 
 

@@ -162,9 +162,9 @@ async def execute_dag(
     layers = validate_and_layer_dag(nodes)
     results: dict[str, DAGNodeResult] = {}
 
-    for layer in layers:
+    aborted = False
+    for layer_idx, layer in enumerate(layers):
         async def _run_one(spec: DAGNodeSpec) -> DAGNodeResult:
-            # Check if any dependency failed/cancelled.
             failed_deps = [
                 d for d in spec.depends_on if d in results and results[d].status != "completed"
             ]
@@ -209,11 +209,35 @@ async def execute_dag(
                 )
 
         if fail_fast:
-            tasks = [asyncio.create_task(_run_one(spec)) for spec in layer]
-            layer_results = await asyncio.gather(*tasks)
-            for res in layer_results:
-                results[res.node_id] = res
-            if any(r.status != "completed" for r in layer_results):
+            pending: set[asyncio.Task[DAGNodeResult]] = {
+                asyncio.create_task(_run_one(spec)) for spec in layer
+            }
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    res = task.result()
+                    results[res.node_id] = res
+                    if res.status != "completed":
+                        aborted = True
+                if aborted and pending:
+                    for rem in pending:
+                        rem.cancel()
+                    cancelled_results = await asyncio.gather(*pending)
+                    for cres in cancelled_results:
+                        results[cres.node_id] = cres
+                    pending.clear()
+                    break
+            if aborted:
+                for rest_layer in layers[layer_idx + 1 :]:
+                    for spec in rest_layer:
+                        results[spec.id] = DAGNodeResult(
+                            node_id=spec.id,
+                            role=spec.role,
+                            output_text="",
+                            taint_ids=frozenset(),
+                            status="cancelled",
+                            error="Skipped due to fail_fast abort",
+                        )
                 break
         else:
             layer_results = await asyncio.gather(*(_run_one(spec) for spec in layer))
