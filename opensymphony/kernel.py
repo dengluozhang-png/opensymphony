@@ -202,6 +202,34 @@ class SymphonyKernel:
             self._human_adapter = HumanAdapter(self, self._intent_bridge)
         return await self._human_adapter.handle_message(user_id, message, target_agent)
 
+    def load_souls(self, souls_dir: Path | str) -> dict[str, Soul]:
+        """Load souls from a directory into the kernel and return them."""
+        path = Path(souls_dir)
+        self.souls_dir = path
+        loaded = load_souls_dir(path)
+        self._souls.update(loaded)
+        logger.info(f"Loaded {len(loaded)} souls from {path}")
+        return loaded
+
+    def chat(self, soul_or_agent_id: str, message: str, **kwargs: Any) -> str:
+        """Chat with an existing agent or soul by ID, returning reply text.
+
+        Looks up an agent by ID first, then reuses an agent with the matching
+        soul ID, or creates a new agent if that soul is loaded.
+        """
+        agent = self._agents.get(soul_or_agent_id)
+        if not agent:
+            runnable = (AgentStatus.INIT, AgentStatus.ACTIVE, AgentStatus.IDLE)
+            matching = [a for a in self._pool.find_by_soul(soul_or_agent_id) if a.status in runnable]
+            agent = matching[0] if matching else None
+        if not agent:
+            if soul_or_agent_id in self._souls:
+                agent = self.create_agent(soul_id=soul_or_agent_id)
+            else:
+                raise KeyError(f"Unknown agent or soul: {soul_or_agent_id!r}")
+        response = agent.chat(message, **kwargs)
+        return response.content
+
     def get_agent(self, agent_id: str) -> Agent | None:
         return self._agents.get(agent_id)
 
