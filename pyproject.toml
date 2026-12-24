@@ -32,12 +32,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+tui = [
+    "textual>=1.0",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "asgi-lifespan>=2.1",
     "ruff>=0.6",
     "build>=1.2",
+    "textual>=1.0",
 ]
 
 [project.scripts]
@@ -48,7 +52,7 @@ include = ["opensymphony*"]
 exclude = ["examples*", "tests*"]
 
 [tool.setuptools.package-data]
-opensymphony = ["storage/*.sql", "roles/*.yaml"]
+opensymphony = ["storage/*.sql", "roles/*.yaml", "tui/*.tcss"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -320,6 +320,41 @@ async def _run_client(
         return EXIT_FAILED
 
 
+def _acquire_daemon_connection(
+    args: argparse.Namespace,
+    cfg: SymphonyConfig,
+    explicit_path: Path | None,
+    ws: Path,
+) -> tuple[str | None, str | None, _EphemeralDaemon | None, str]:
+    if args.server:
+        base_url = args.server.rstrip("/")
+        token, err = _resolve_client_token(base_url, cfg.resolved_state_dir())
+        return (base_url, token, None, "") if token else (None, None, None, err)
+
+    default_url = f"http://127.0.0.1:{cfg.server.port}"
+    daemon_alive = False
+    try:
+        r = httpx.get(f"{default_url}/v1/health", timeout=0.3, trust_env=False)
+        daemon_alive = r.status_code == 200
+    except httpx.HTTPError:
+        daemon_alive = False
+
+    if daemon_alive:
+        token, err = _resolve_client_token(default_url, cfg.resolved_state_dir())
+        return (default_url, token, None, "") if token else (None, None, None, err)
+
+    has_trusted_file = explicit_path is not None or os.path.lexists(default_trusted_config_path())
+    allowed = cfg.workspace.resolved_allowed_roots()
+    if not has_trusted_file and not any(ws == ar or is_within(ws, ar) for ar in allowed):
+        cfg.workspace.allowed_roots = [str(ws)]
+    try:
+        ephemeral = _EphemeralDaemon(cfg, config_path=explicit_path)
+        ephemeral.start()
+    except (SecurityError, RuntimeError) as exc:
+        return None, None, None, f"Failed starting ephemeral daemon: {exc}"
+    return ephemeral.base_url, ephemeral.token, ephemeral, ""
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     try:
         cfg, explicit_path = _load_cli_config(args.config)
@@ -328,43 +363,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return EXIT_CONFIG_OR_AUTH
 
     ws = Path(args.workspace).resolve()
-    ephemeral: _EphemeralDaemon | None = None
-    if args.server:
-        base_url = args.server.rstrip("/")
-        token, err = _resolve_client_token(base_url, cfg.resolved_state_dir())
-        if not token:
-            print(err, file=sys.stderr)
-            return EXIT_CONFIG_OR_AUTH
-    else:
-        default_url = f"http://127.0.0.1:{cfg.server.port}"
-        daemon_alive = False
-        try:
-            r = httpx.get(f"{default_url}/v1/health", timeout=0.3, trust_env=False)
-            daemon_alive = r.status_code == 200
-        except httpx.HTTPError:
-            daemon_alive = False
-
-        if daemon_alive:
-            base_url = default_url
-            token, err = _resolve_client_token(base_url, cfg.resolved_state_dir())
-            if not token:
-                print(err, file=sys.stderr)
-                return EXIT_CONFIG_OR_AUTH
-        else:
-            has_trusted_file = explicit_path is not None or os.path.lexists(
-                default_trusted_config_path()
-            )
-            allowed = cfg.workspace.resolved_allowed_roots()
-            if not has_trusted_file and not any(ws == ar or is_within(ws, ar) for ar in allowed):
-                cfg.workspace.allowed_roots = [str(ws)]
-            try:
-                ephemeral = _EphemeralDaemon(cfg, config_path=explicit_path)
-                ephemeral.start()
-            except (SecurityError, RuntimeError) as exc:
-                print(f"Failed starting ephemeral daemon: {exc}", file=sys.stderr)
-                return EXIT_CONFIG_OR_AUTH
-            base_url = ephemeral.base_url
-            token = ephemeral.token
+    base_url, token, ephemeral, err = _acquire_daemon_connection(args, cfg, explicit_path, ws)
+    if not base_url or not token:
+        print(err, file=sys.stderr)
+        return EXIT_CONFIG_OR_AUTH
 
     try:
         return asyncio.run(
@@ -378,6 +380,45 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 non_interactive=args.non_interactive,
             )
         )
+    finally:
+        if ephemeral is not None:
+            ephemeral.stop()
+
+
+def _cmd_tui(args: argparse.Namespace) -> int:
+    try:
+        from .tui.app import SymphonyTUI
+        from .tui.client import SymphonyAPIClient
+    except ImportError:
+        print(
+            "Textual is required for `symphony tui`. Install with: pip install 'opensymphony[tui]'",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG_OR_AUTH
+
+    try:
+        cfg, explicit_path = _load_cli_config(args.config)
+    except (ConfigError, ValueError) as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_OR_AUTH
+
+    ws = Path(args.workspace).resolve()
+    base_url, token, ephemeral, err = _acquire_daemon_connection(args, cfg, explicit_path, ws)
+    if not base_url or not token:
+        print(err, file=sys.stderr)
+        return EXIT_CONFIG_OR_AUTH
+
+    async def _launch() -> None:
+        client = SymphonyAPIClient(base_url=base_url, token=token)
+        try:
+            app = SymphonyTUI(client, workspace_root=str(ws), initial_mode=args.mode)
+            await app.run_async()
+        finally:
+            await client.aclose()
+
+    try:
+        asyncio.run(_launch())
+        return EXIT_OK
     finally:
         if ephemeral is not None:
             ephemeral.stop()
@@ -407,6 +448,13 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--non-interactive", action="store_true", help="Auto-deny approvals (exit 2)")
     p_run.add_argument("prompt", help="Instruction to execute")
     p_run.set_defaults(func=_cmd_run)
+
+    p_tui = sub.add_parser("tui", help="Launch the interactive multi-track Textual TUI")
+    p_tui.add_argument("--config", default=None, help="Path to trusted symphony.yaml")
+    p_tui.add_argument("--server", default=None, help="Explicit server URL (e.g. http://127.0.0.1:18792)")
+    p_tui.add_argument("--workspace", default=".", help="Workspace directory path")
+    p_tui.add_argument("--mode", choices=["plan", "build"], default="plan")
+    p_tui.set_defaults(func=_cmd_tui)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
