@@ -686,4 +686,5 @@ async def test_cli_token_guard_and_sse_reconnect(tmp_path: Path, monkeypatch: py
     )
     assert rc_fail == EXIT_FAILED
     assert EXIT_CONFIG_OR_AUTH == 3
-    assert stat.S_IMODE(tok_file.stat().st_mode) in (0o600, 0o644)
+    if sys.platform != "win32":
+        assert stat.S_IMODE(tok_file.stat().st_mode) in (0o600, 0o644)

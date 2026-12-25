@@ -352,6 +352,16 @@ class WorkspacePathGuard:
         try:
             st = os.lstat(resolved)
         except FileNotFoundError:
+            cur = resolved.parent
+            while cur != self.workspace_root and cur != cur.parent:
+                try:
+                    pst = os.lstat(cur)
+                except FileNotFoundError:
+                    cur = cur.parent
+                    continue
+                if not stat.S_ISDIR(pst.st_mode):
+                    raise PathGuardError(f"Parent path is not a directory: {rel_posix!r}") from None
+                break
             return "<absent>"
         except NotADirectoryError as exc:
             raise PathGuardError(f"Parent path is not a directory: {rel_posix!r}") from exc

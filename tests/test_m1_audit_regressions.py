@@ -767,7 +767,8 @@ def test_redaction_long_secrets_pem_linear_json_and_cycles():
 
 
 async def test_storage_special_uri_chars_and_ordered_event_dispatch(tmp_path: Path):
-    special_dir = tmp_path / "dir#1?q=2%20ok"
+    special_name = "dir#1%20ok space" if sys.platform == "win32" else "dir#1?q=2%20ok"
+    special_dir = tmp_path / special_name
     db_path = special_dir / "symphony.db"
     received: list[int] = []
 
