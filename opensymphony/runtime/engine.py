@@ -107,6 +107,14 @@ class SymphonyEngine:
         self.precedents = PrecedentStore(self.storage)
         self.scout_runner = scout_runner or (ScoutSubprocessRunner() if use_scout_subprocess else None)
 
+        from ..mcp import MCPBridgeManager
+
+        self.mcp_bridge = MCPBridgeManager(
+            config.mcp_servers,
+            registry=self.registry,
+            redactor=self.storage.redactor,
+        )
+
         forbidden_roots = [self.state_dir, self.config_path.parent.resolve()]
         self.gate = ExecutionGate(
             registry=self.registry,
@@ -135,7 +143,13 @@ class SymphonyEngine:
         if self._started:
             return
         await self.storage.start()
-        await self.precedents.seed_policy_precedents(self.config.governance.policy_precedents)
+        try:
+            await self.precedents.seed_policy_precedents(self.config.governance.policy_precedents)
+            await self.mcp_bridge.start()
+        except Exception:
+            await self.mcp_bridge.stop()
+            await self.storage.stop()
+            raise
         self._started = True
 
     async def stop(self) -> None:
@@ -146,6 +160,7 @@ class SymphonyEngine:
         if self._active_tasks:
             await asyncio.gather(*list(self._active_tasks.values()), return_exceptions=True)
         await self.gate.wait_background_tasks()
+        await self.mcp_bridge.stop()
         await self.router.aclose()
         await self.storage.stop()
         self._started = False
@@ -1049,6 +1064,9 @@ class SymphonyEngine:
         except PrecedentError as exc:
             raise EngineError(str(exc), exc.status_code) from exc
 
+    def list_mcp_servers(self) -> list[dict[str, Any]]:
+        return self.mcp_bridge.describe_servers()
+
     def status_summary(self) -> dict[str, Any]:
         from .. import HONEST_SECURITY_BOUNDARIES, __version__
 
@@ -1071,6 +1089,7 @@ class SymphonyEngine:
                 "soft_lint_hooks_count": len(self.soft_lint_hooks),
                 "human_precedents_enabled": True,
             },
+            "mcp_servers": self.mcp_bridge.summary(),
             "honest_security_boundaries": list(HONEST_SECURITY_BOUNDARIES),
         }
 

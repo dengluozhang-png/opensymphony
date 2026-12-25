@@ -42,7 +42,7 @@ GateDecisionKind = Literal[
     "conflict",
 ]
 TaintSourceType = Literal[
-    "web_fetch", "untrusted_workspace_file", "scout_output", "tainted_artifact"
+    "web_fetch", "untrusted_workspace_file", "scout_output", "tainted_artifact", "mcp_output"
 ]
 PrecedentSource = Literal["policy", "human_approved", "auto_observed"]
 

@@ -101,6 +101,7 @@ class StorageEngine:
         schema_sql = files("opensymphony.storage").joinpath("schema.sql").read_text(encoding="utf-8")
         try:
             conn.executescript(schema_sql)
+            self._migrate_taint_provenance_if_needed(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
                 ("schema_version", _SCHEMA_VERSION),
@@ -112,6 +113,52 @@ class StorageEngine:
         self._write_conn = conn
         for suffix in ("", "-wal", "-shm"):
             _set_private_file(Path(f"{self.db_path}{suffix}"))
+
+    @staticmethod
+    def _migrate_taint_provenance_if_needed(conn: sqlite3.Connection) -> None:
+        """Upgrade pre-M3b taint_provenance CHECK constraint to include 'mcp_output' losslessly."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='taint_provenance'"
+        ).fetchone()
+        if row is None or "'mcp_output'" in str(row["sql"] or ""):
+            return
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                CREATE TABLE taint_provenance__new (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    source_type TEXT NOT NULL CHECK (source_type IN (
+                        'web_fetch', 'untrusted_workspace_file', 'scout_output',
+                        'tainted_artifact', 'mcp_output'
+                    )),
+                    source_uri TEXT NOT NULL,
+                    producer_worker_id TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO taint_provenance__new "
+                "(id, run_id, source_type, source_uri, producer_worker_id, content_sha256, created_at) "
+                "SELECT id, run_id, source_type, source_uri, producer_worker_id, content_sha256, created_at "
+                "FROM taint_provenance"
+            )
+            conn.execute("DROP TABLE taint_provenance")
+            conn.execute("ALTER TABLE taint_provenance__new RENAME TO taint_provenance")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_taint_run ON taint_provenance(run_id)"
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON;")
 
     def _get_read_conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)

@@ -276,6 +276,10 @@ class SymphonyAPIClient:
     async def revoke_precedent(self, precedent_id: str) -> dict[str, Any]:
         return await self._request("DELETE", f"/v1/precedents/{precedent_id}")
 
+    async def list_mcp_servers(self) -> list[dict[str, Any]]:
+        data = await self._request("GET", "/v1/mcp/servers")
+        return list(data.get("servers") or [])
+
     async def iter_run_events(
         self,
         run_id: str,

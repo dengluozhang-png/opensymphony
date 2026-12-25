@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS taint_provenance (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     source_type TEXT NOT NULL CHECK (source_type IN (
-        'web_fetch', 'untrusted_workspace_file', 'scout_output', 'tainted_artifact'
+        'web_fetch', 'untrusted_workspace_file', 'scout_output', 'tainted_artifact', 'mcp_output'
     )),
     source_uri TEXT NOT NULL,
     producer_worker_id TEXT NOT NULL,

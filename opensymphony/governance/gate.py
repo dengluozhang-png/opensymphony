@@ -745,12 +745,22 @@ class ExecutionGate:
                 tid = await self.taint_engine.record_provenance(
                     run_id=inv.run_id,
                     session_id=None,
-                    source_type="web_fetch",
-                    source_uri=str(result.metadata.get("source_uri", target_url or "")),
+                    source_type=manifest.taint_source_type,
+                    source_uri=str(result.metadata.get("source_uri", target_url or inv.tool_name)),
                     producer_worker_id=inv.worker_id,
                     content=canonical_json(result.output),
                 )
                 new_taints.add(tid)
+        elif manifest.produces_taint and result.metadata.get("taint_from_error"):
+            tid = await self.taint_engine.record_provenance(
+                run_id=inv.run_id,
+                session_id=None,
+                source_type=manifest.taint_source_type,
+                source_uri=str(result.metadata.get("source_uri", target_url or inv.tool_name)),
+                producer_worker_id=inv.worker_id,
+                content=str(result.error),
+            )
+            new_taints.add(tid)
 
         if new_taints or priv_updated:
             run_state.tainted_ids.update(new_taints)

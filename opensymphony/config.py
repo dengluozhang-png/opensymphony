@@ -15,11 +15,49 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .models import RiskLevel, RoleName, RunMode, TrustZone, WorkspaceTrust, normalize_key
+from .models import (
+    RiskLevel,
+    RoleName,
+    RunMode,
+    SideEffect,
+    TrustZone,
+    WorkspaceTrust,
+    normalize_key,
+)
 from .tools.net_guard import SSRFBlockedError, validate_ip_is_public_unicast
 from .utils.pathsafe import is_within
 
 _METHOD_CARD_RE = re.compile(r"^[a-z0-9_:/-]{1,64}$")
+_MCP_SERVER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_MCP_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_FORBIDDEN_MCP_ENV_KEYS = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "LD_DYNAMIC_WEAK",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONINSPECT",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "GCONV_PATH",
+        "IFS",
+        "PROMPT_COMMAND",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+    }
+)
+_FORBIDDEN_MCP_ENV_PREFIXES = ("DYLD_", "LD_", "BASH_FUNC_")
 _ALT_IP_HOST_RE = re.compile(
     r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$",
     re.IGNORECASE,
@@ -39,6 +77,8 @@ _SENSITIVE_PROJECT_KEYS = frozenset(
         "api_key_env",
         "default_trust",
         "workspace",
+        "mcp",
+        "mcp_servers",
     }
 )
 
@@ -278,6 +318,129 @@ class ProjectConfig(_StrictModel):
         return value
 
 
+def _is_forbidden_mcp_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in _FORBIDDEN_MCP_ENV_KEYS:
+        return True
+    return any(upper.startswith(prefix) for prefix in _FORBIDDEN_MCP_ENV_PREFIXES)
+
+
+class MCPToolPolicyConfig(_StrictModel):
+    """Per-tool governance policy for an explicitly allowlisted MCP tool (trusted config only)."""
+
+    risk_level: RiskLevel = "P0"
+    side_effect: SideEffect = "external_net"
+    produces_taint: bool = True
+    allowed_zones: list[Literal["untrusted", "privileged"]] = Field(
+        default_factory=lambda: ["privileged"]
+    )
+    timeout_s: float | None = Field(default=None, ge=1.0, le=300.0)
+    max_calls_per_run: int = Field(default=10, ge=1, le=100)
+    max_output_bytes: int = Field(default=65536, ge=1024, le=262144)
+    schema_sha256: str | None = None
+    description_override: str | None = None
+
+    @field_validator("schema_sha256")
+    @classmethod
+    def _validate_sha(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not _SHA256_HEX_RE.match(cleaned):
+            raise ValueError("schema_sha256 must be a 64-char lowercase hex SHA-256 digest")
+        return cleaned
+
+    @field_validator("description_override")
+    @classmethod
+    def _validate_desc_override(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value.encode("utf-8")) > 512:
+            raise ValueError("description_override cannot exceed 512 UTF-8 bytes")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> MCPToolPolicyConfig:
+        if not self.allowed_zones:
+            raise ValueError("MCP tool allowed_zones must not be empty")
+        if self.side_effect == "external_net" and not self.produces_taint:
+            raise ValueError("MCP tools with side_effect='external_net' must set produces_taint=True")
+        return self
+
+
+class MCPServerConfig(_StrictModel):
+    """Controlled stdio MCP server definition (allowed ONLY in trusted host config)."""
+
+    transport: Literal["stdio"] = "stdio"
+    command: str
+    args: list[str] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)
+    env_static: dict[str, str] = Field(default_factory=dict)
+    secret_env_keys: list[str] = Field(default_factory=list)
+    timeout_s: float = Field(default=30.0, ge=1.0, le=300.0)
+    startup_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
+    max_in_flight: int = Field(default=4, ge=1, le=32)
+    max_restarts: int = Field(default=3, ge=0, le=10)
+    required: bool = False
+    allowed_tools: dict[str, MCPToolPolicyConfig] = Field(default_factory=dict)
+
+    @field_validator("command")
+    @classmethod
+    def _validate_command(cls, value: str) -> str:
+        s = value.strip()
+        if not s or "\x00" in s or "\n" in s or "\r" in s:
+            raise ValueError("MCP server command must be a non-empty single-line executable")
+        return s
+
+    @field_validator("args")
+    @classmethod
+    def _validate_args(cls, value: list[str]) -> list[str]:
+        if len(value) > 64:
+            raise ValueError("MCP server args cannot exceed 64 entries")
+        for arg in value:
+            if "\x00" in arg:
+                raise ValueError("MCP server args must not contain NUL bytes")
+        return value
+
+    @field_validator("env_passthrough", "secret_env_keys")
+    @classmethod
+    def _validate_env_names(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not _ENV_VAR_NAME_RE.match(name):
+                raise ValueError(f"Invalid environment variable name: {name!r}")
+            if _is_forbidden_mcp_env_key(name):
+                raise ValueError(f"Forbidden loader/injection environment variable: {name!r}")
+        return value
+
+    @field_validator("env_static")
+    @classmethod
+    def _validate_env_static(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 64:
+            raise ValueError("env_static cannot exceed 64 entries")
+        for k, v in value.items():
+            if not _ENV_VAR_NAME_RE.match(k):
+                raise ValueError(f"Invalid environment variable name: {k!r}")
+            if _is_forbidden_mcp_env_key(k):
+                raise ValueError(f"Forbidden loader/injection environment variable: {k!r}")
+            if "\x00" in v:
+                raise ValueError(f"env_static value for {k!r} must not contain NUL bytes")
+        return value
+
+    @field_validator("allowed_tools")
+    @classmethod
+    def _validate_allowed_tools(
+        cls, value: dict[str, MCPToolPolicyConfig]
+    ) -> dict[str, MCPToolPolicyConfig]:
+        if len(value) > 64:
+            raise ValueError("At most 64 allowed_tools per MCP server")
+        for tname in value:
+            if tname == "*" or not _MCP_TOOL_NAME_RE.match(tname):
+                raise ValueError(
+                    f"Invalid MCP allowed_tool name {tname!r} (wildcards are forbidden)"
+                )
+        return value
+
+
 class SymphonyConfig(_StrictModel):
     state_dir: str = Field(default_factory=lambda: str(default_state_dir()))
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -285,6 +448,28 @@ class SymphonyConfig(_StrictModel):
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     roles: dict[str, RoleConfig] = Field(default_factory=dict)
     governance: GovernanceConfig = Field(default_factory=GovernanceConfig)
+    mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _validate_mcp_servers(cls, value: dict[str, MCPServerConfig]) -> dict[str, MCPServerConfig]:
+        if len(value) > 16:
+            raise ValueError("At most 16 mcp_servers may be configured")
+        for sid in value:
+            if not _MCP_SERVER_ID_RE.match(sid):
+                raise ValueError(f"Invalid MCP server ID: {sid!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_mcp_role_isolation(self) -> SymphonyConfig:
+        for role_name, role in self.roles.items():
+            if role.trust_zone == "judge_isolated":
+                bad = [t for t in role.allowed_tools if t.startswith("mcp__")]
+                if bad:
+                    raise ValueError(
+                        f"judge_isolated role {role_name!r} cannot be granted MCP tools: {bad}"
+                    )
+        return self
 
     def resolved_state_dir(self) -> Path:
         return _expand_path(self.state_dir)
@@ -442,6 +627,8 @@ def is_root_in_list(candidate: Path, roots: list[Path]) -> bool:
 __all__ = [
     "ConfigError",
     "GovernanceConfig",
+    "MCPServerConfig",
+    "MCPToolPolicyConfig",
     "ModelPricing",
     "PolicyPrecedentConfig",
     "ProjectConfig",

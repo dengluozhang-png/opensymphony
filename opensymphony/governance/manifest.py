@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..models import RiskLevel, SideEffect, TrustZone
+from ..models import RiskLevel, SideEffect, TaintSourceType, TrustZone
 from ..tools.base import BaseTool
 from ..tools.fs_tools import (
     FileDeleteTool,
@@ -26,6 +26,7 @@ class ToolManifest:
     path_fields: tuple[str, ...] = ()
     url_fields: tuple[str, ...] = ()
     produces_taint: bool = False
+    taint_source_type: TaintSourceType = "web_fetch"
     timeout_s: float = 30.0
     max_output_bytes: int = 65536
     max_calls_per_run: int = 20
@@ -41,6 +42,9 @@ class ToolRegistry:
         if tool.name != manifest.name:
             raise ValueError(f"Tool name {tool.name!r} != manifest name {manifest.name!r}")
         self._entries[manifest.name] = (tool, manifest)
+
+    def unregister(self, name: str) -> bool:
+        return self._entries.pop(name, None) is not None
 
     def get(self, name: str) -> tuple[BaseTool, ToolManifest] | None:
         return self._entries.get(name)

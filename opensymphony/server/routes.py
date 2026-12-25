@@ -379,6 +379,11 @@ async def revoke_precedent(precedent_id: str, request: Request) -> dict[str, Any
         raise _handle_engine_error(exc) from exc
 
 
+@router.get("/mcp/servers")
+async def list_mcp_servers(request: Request) -> dict[str, Any]:
+    return {"servers": _engine(request).list_mcp_servers()}
+
+
 __all__ = [
     "ApprovalDecisionRequest",
     "CreatePrecedentRequest",
