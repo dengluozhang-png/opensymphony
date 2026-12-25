@@ -194,3 +194,14 @@ CREATE TABLE IF NOT EXISTS precedents (
 );
 CREATE INDEX IF NOT EXISTS idx_precedents_lookup
     ON precedents(source, workspace_root, tool_name);
+
+CREATE TABLE IF NOT EXISTS precedent_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    precedent_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('created', 'updated', 'revoked')),
+    principal_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_precedent_audit_pid
+    ON precedent_audit_log(precedent_id, id);

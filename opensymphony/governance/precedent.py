@@ -61,6 +61,12 @@ class PrecedentRecord:
         }
 
 
+def _normalize_ws_root(workspace_root: str) -> str:
+    norm = normalize_key(str(Path(workspace_root).resolve()))
+    stripped = norm.rstrip("/")
+    return stripped if stripped else norm
+
+
 def _row_to_record(row: sqlite3.Row) -> PrecedentRecord:
     return PrecedentRecord(
         id=str(row["id"]),
@@ -151,9 +157,15 @@ class PrecedentStore:
     ) -> PrecedentRecord:
         if max_risk_level not in ("P1", "P2"):
             raise PrecedentError("max_risk_level must be 'P1' or 'P2' (P0 cannot be waived)", 400)
-        if approved and (tool_name == "web_fetch" or tool_side_effect == "external_net"):
+        if approved and (
+            tool_name == "web_fetch"
+            or tool_side_effect is None
+            or tool_side_effect == "external_net"
+        ):
             raise PrecedentError(
-                "ALLOW precedents are forbidden for external_net / web_fetch tools", 400
+                "ALLOW precedents require an explicit non-external_net tool_side_effect "
+                "and are forbidden for web_fetch",
+                400,
             )
         try:
             scope_norm = normalize_precedent_scope(path_scope)
@@ -164,7 +176,7 @@ class PrecedentStore:
         if expires_at is not None and (not math.isfinite(expires_at) or expires_at <= now):
             raise PrecedentError("expires_at must be a finite future timestamp", 400)
 
-        ws_norm = normalize_key(str(Path(workspace_root).resolve())).rstrip("/")
+        ws_norm = _normalize_ws_root(workspace_root)
         pid = (
             "hum_"
             + sha256_text(
@@ -179,10 +191,24 @@ class PrecedentStore:
                 )
             )[:16]
         )
-        raw_reason = f"[{principal.id}] {reasoning.strip()}" if reasoning.strip() else f"[{principal.id}]"
+        prefix = f"[{principal.id}]"
+        raw_reason = f"{prefix} {reasoning.strip()}" if reasoning.strip() else prefix
         safe_reason = self.storage.sanitize_text(raw_reason, max_bytes=1024)
+        def _insert(conn: sqlite3.Connection) -> tuple[str, PrecedentRecord | None]:
+            existing = conn.execute(
+                "SELECT source, reasoning FROM precedents WHERE id=?", (pid,)
+            ).fetchone()
+            action = "created"
+            if existing is not None:
+                if existing["source"] != "human_approved":
+                    return "forbidden_source", None
+                existing_reason = str(existing["reasoning"] or "")
+                if not (
+                    existing_reason == prefix or existing_reason.startswith(f"{prefix} ")
+                ):
+                    return "conflict", None
+                action = "updated"
 
-        def _insert(conn: sqlite3.Connection) -> PrecedentRecord:
             conn.execute(
                 "INSERT OR REPLACE INTO precedents "
                 "(id, source, workspace_root, tool_name, path_scope, max_risk_level, "
@@ -207,9 +233,37 @@ class PrecedentStore:
                 (pid,),
             ).fetchone()
             assert row is not None
-            return _row_to_record(row)
+            rec = _row_to_record(row)
+            audit_payload = self.storage.redactor.sanitize_value(
+                {
+                    "workspace_root": rec.workspace_root,
+                    "tool_name": rec.tool_name,
+                    "path_scope": rec.path_scope,
+                    "max_risk_level": rec.max_risk_level,
+                    "approved": rec.approved,
+                    "expires_at": rec.expires_at,
+                    "reasoning": rec.reasoning,
+                }
+            )
+            conn.execute(
+                "INSERT INTO precedent_audit_log "
+                "(precedent_id, action, principal_id, payload_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (rec.id, action, principal.id, canonical_json(audit_payload), now),
+            )
+            return "ok", rec
 
-        return await self.storage.write_tx(_insert)
+        status, record = await self.storage.write_tx(_insert)
+        if status == "forbidden_source":
+            raise PrecedentError("Cannot overwrite a non-human_approved precedent", 403)
+        if status == "conflict":
+            raise PrecedentError(
+                f"Precedent {pid!r} already exists and was created by a different principal; "
+                "revoke it first before replacing",
+                409,
+            )
+        assert record is not None
+        return record
 
     async def list_precedents(
         self,
@@ -224,7 +278,7 @@ class PrecedentStore:
         clauses: list[str] = []
         params: list[object] = []
         if workspace_root:
-            ws_norm = normalize_key(str(Path(workspace_root).resolve())).rstrip("/")
+            ws_norm = _normalize_ws_root(workspace_root)
             clauses.append("workspace_root = ?")
             params.append(ws_norm)
         if source:
@@ -247,29 +301,51 @@ class PrecedentStore:
         rows = await self.storage.read(_query)
         return [_row_to_record(r) for r in rows]
 
-    async def revoke_precedent(self, precedent_id: str) -> None:
-        """Revoke a ``human_approved`` precedent; refuses to delete config-seeded ``policy`` rows."""
+    async def revoke_precedent(
+        self, precedent_id: str, *, principal: Principal | None = None
+    ) -> None:
+        """Revoke a ``human_approved`` precedent and append to ``precedent_audit_log``."""
+        now = time.time()
+        actor_id = principal.id if principal is not None else "unknown"
 
-        def _delete(conn: sqlite3.Connection) -> str:
+        def _delete(conn: sqlite3.Connection) -> tuple[str, str]:
             row = conn.execute(
-                "SELECT source FROM precedents WHERE id=?", (precedent_id,)
+                "SELECT id, source, workspace_root, tool_name, path_scope, "
+                "max_risk_level, approved FROM precedents WHERE id=?",
+                (precedent_id,),
             ).fetchone()
             if row is None:
-                return "not_found"
-            if row["source"] != "human_approved":
-                return "forbidden"
+                return "not_found", ""
+            src = str(row["source"])
+            if src != "human_approved":
+                return "forbidden", src
             conn.execute(
                 "DELETE FROM precedents WHERE id=? AND source='human_approved'",
                 (precedent_id,),
             )
-            return "deleted"
+            audit_payload = self.storage.redactor.sanitize_value(
+                {
+                    "workspace_root": str(row["workspace_root"]),
+                    "tool_name": str(row["tool_name"]),
+                    "path_scope": str(row["path_scope"]),
+                    "max_risk_level": str(row["max_risk_level"]),
+                    "approved": bool(row["approved"]),
+                }
+            )
+            conn.execute(
+                "INSERT INTO precedent_audit_log "
+                "(precedent_id, action, principal_id, payload_json, created_at) "
+                "VALUES (?, 'revoked', ?, ?, ?)",
+                (precedent_id, actor_id, canonical_json(audit_payload), now),
+            )
+            return "deleted", src
 
-        outcome = await self.storage.write_tx(_delete)
+        outcome, src = await self.storage.write_tx(_delete)
         if outcome == "not_found":
             raise PrecedentError(f"Precedent not found: {precedent_id!r}", 404)
         if outcome == "forbidden":
             raise PrecedentError(
-                "Only human_approved precedents can be revoked via API; edit config for policy rows",
+                f"Cannot revoke {src!r} precedent via API; only human_approved rows are mutable",
                 403,
             )
 

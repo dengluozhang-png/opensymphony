@@ -23,6 +23,7 @@ from ..config import (
 from ..extensions import (
     MAX_METHOD_CARDS,
     METHOD_CARD_ID_RE,
+    MethodCardError,
     MethodCardProvider,
     SoftLintHook,
     resolve_method_cards_context,
@@ -448,12 +449,31 @@ class SymphonyEngine:
         card_context = ""
         card_resolution: dict[str, list[str]] | None = None
         if requested_cards:
+            # Cheap preflight checks before invoking external CardForge provider (lock-free).
+            if session_id in self._deleting_sessions:
+                raise EngineError(f"Session {session_id!r} is being deleted", 409)
+            await self.get_session(session_id)
+            pre_mono = time.monotonic()
+            pre_cutoff = pre_mono - 60.0
+            active_recent = sum(1 for ts in self._run_timestamps if ts >= pre_cutoff)
+            if active_recent >= self.config.server.run_rate_limit_per_minute:
+                raise EngineError("run_rate_limit_per_minute exceeded", 429)
+            if len(self._active_runs) >= self.config.server.max_concurrent_runs:
+                raise EngineError("Server max_concurrent_runs reached", 429)
+            existing_pre = self._session_active_run.get(session_id)
+            if existing_pre is not None:
+                raise EngineError(
+                    f"Session {session_id!r} already has an active run ({existing_pre})", 409
+                )
             try:
                 card_context, resolved_ids, missing_ids = await resolve_method_cards_context(
                     self.method_card_provider, requested_cards
                 )
             except ValueError as exc:
                 raise EngineError(str(exc), 400) from exc
+            except MethodCardError as exc:
+                safe_msg = self.storage.sanitize_text(str(exc), max_bytes=512)
+                raise EngineError(safe_msg, exc.status_code) from exc
             card_resolution = {"resolved": resolved_ids, "missing": missing_ids}
 
         # Serialize all in-flight Runs per Session (plan or build) and snapshot session inside lock.
@@ -534,22 +554,23 @@ class SymphonyEngine:
             self._session_active_run[session_id] = rid
             self._run_timestamps.append(now_mono)
 
-            await self.storage.emit_events(
-                [
-                    (
-                        rid,
-                        "",
-                        "run.started",
-                        {
-                            "session_id": session_id,
-                            "mode": mode_snapshot,
-                            "kind": kind,
-                            "entry_role": entry_role,
-                            "tainted": bool(inherited_taints),
-                        },
-                    )
-                ]
-            )
+            initial_events: list[tuple[str, str, str, dict[str, Any]]] = [
+                (
+                    rid,
+                    "",
+                    "run.started",
+                    {
+                        "session_id": session_id,
+                        "mode": mode_snapshot,
+                        "kind": kind,
+                        "entry_role": entry_role,
+                        "tainted": bool(inherited_taints),
+                    },
+                )
+            ]
+            if card_resolution is not None:
+                initial_events.append((rid, "", "run.method_cards_resolved", card_resolution))
+            await self.storage.emit_events(initial_events)
 
             prompt_urls = (
                 extract_exact_urls(clean_prompt)
@@ -568,7 +589,6 @@ class SymphonyEngine:
                     prior_messages=prior_messages,
                     prompt_exact_urls=prompt_urls,
                     card_context=card_context,
-                    card_resolution=card_resolution,
                 )
             )
             self._active_tasks[rid] = task
@@ -588,17 +608,12 @@ class SymphonyEngine:
         prior_messages: list[dict[str, Any]],
         prompt_exact_urls: frozenset[str],
         card_context: str = "",
-        card_resolution: dict[str, list[str]] | None = None,
     ) -> None:
         pb = PrefixBuilder(
             workspace_header=f"Workspace trust: {run_state.workspace_trust}."
         )
         rid = run_state.run_id
         try:
-            if card_resolution is not None:
-                await self.storage.emit_events(
-                    [(rid, "", "run.method_cards_resolved", card_resolution)]
-                )
             if kind == "single":
                 rcfg = self.config.roles[entry_role]
                 wid = f"w_{uuid.uuid4().hex[:10]}"
@@ -689,6 +704,7 @@ class SymphonyEngine:
                     workspace_root=run_state.workspace_root,
                     output_text=out_text,
                     changed_paths=changed_paths,
+                    redact_fn=self.storage.redactor.redact_text,
                 )
                 if findings:
                     safe_findings = self.storage.redactor.sanitize_value(findings)
@@ -1024,9 +1040,11 @@ class SymphonyEngine:
         )
         return [r.to_dict() for r in items]
 
-    async def revoke_precedent(self, precedent_id: str) -> dict[str, Any]:
+    async def revoke_precedent(
+        self, precedent_id: str, *, principal: Principal | None = None
+    ) -> dict[str, Any]:
         try:
-            await self.precedents.revoke_precedent(precedent_id)
+            await self.precedents.revoke_precedent(precedent_id, principal=principal)
             return {"id": precedent_id, "revoked": True}
         except PrecedentError as exc:
             raise EngineError(str(exc), exc.status_code) from exc

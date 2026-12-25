@@ -33,7 +33,7 @@ def _is_loopback_base_url(url: str) -> bool:
     if not host:
         return False
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
     except ValueError:
         pass
     if host != "localhost":
@@ -42,7 +42,7 @@ def _is_loopback_base_url(url: str) -> bool:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError:
         return False
-    ips = {info[4][0] for info in infos if info[4]}
+    ips = {str(info[4][0]).split("%", 1)[0] for info in infos if info[4]}
     if not ips:
         return False
     try:

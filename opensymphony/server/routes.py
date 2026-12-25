@@ -372,7 +372,9 @@ async def create_precedent(body: CreatePrecedentRequest, request: Request) -> di
 @router.delete("/precedents/{precedent_id}")
 async def revoke_precedent(precedent_id: str, request: Request) -> dict[str, Any]:
     try:
-        return await _engine(request).revoke_precedent(precedent_id)
+        return await _engine(request).revoke_precedent(
+            precedent_id, principal=_principal(request)
+        )
     except EngineError as exc:
         raise _handle_engine_error(exc) from exc
 
