@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import socket
 from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlparse
@@ -29,10 +30,23 @@ class APIClientError(Exception):
 def _is_loopback_base_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").strip().strip("[]").lower()
-    if host == "localhost":
-        return True
+    if not host:
+        return False
     try:
         return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    if host != "localhost":
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    ips = {info[4][0] for info in infos if info[4]}
+    if not ips:
+        return False
+    try:
+        return all(ipaddress.ip_address(ip).is_loopback for ip in ips)
     except ValueError:
         return False
 
@@ -214,6 +228,53 @@ class SymphonyAPIClient:
 
     async def get_run_telemetry(self, run_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/v1/runs/{run_id}/telemetry")
+
+    async def list_precedents(
+        self,
+        *,
+        workspace_root: str | None = None,
+        source: str | None = None,
+        include_expired: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "include_expired": str(include_expired).lower(),
+            "limit": limit,
+            "offset": offset,
+        }
+        if workspace_root is not None:
+            params["workspace_root"] = workspace_root
+        if source is not None:
+            params["source"] = source
+        data = await self._request("GET", "/v1/precedents", params=params)
+        return list(data.get("precedents") or [])
+
+    async def create_precedent(
+        self,
+        *,
+        workspace_root: str,
+        tool_name: str,
+        path_scope: str,
+        max_risk_level: str,
+        approved: bool,
+        reasoning: str = "",
+        expires_at: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "workspace_root": workspace_root,
+            "tool_name": tool_name,
+            "path_scope": path_scope,
+            "max_risk_level": max_risk_level,
+            "approved": approved,
+            "reasoning": reasoning,
+        }
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        return await self._request("POST", "/v1/precedents", json=body)
+
+    async def revoke_precedent(self, precedent_id: str) -> dict[str, Any]:
+        return await self._request("DELETE", f"/v1/precedents/{precedent_id}")
 
     async def iter_run_events(
         self,

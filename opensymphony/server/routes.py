@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import json
-import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..extensions import MAX_METHOD_CARDS, METHOD_CARD_ID_RE
 from ..governance.approval import ApprovalError
-from ..models import ApprovalDecision, Principal, RunMode, WorkspaceTrust
+from ..models import ApprovalDecision, PrecedentSource, Principal, RunMode, WorkspaceTrust
 from ..runtime.dag import DAGNodeSpec
 from ..runtime.engine import EngineError, SymphonyEngine
 from .sse import stream_run_events
-
-_METHOD_CARD_RE = re.compile(r"^[a-z0-9_:/-]{1,64}$")
 
 router = APIRouter(prefix="/v1")
 
@@ -51,10 +49,10 @@ class CreateRunRequest(_StrictBody):
     @field_validator("method_cards")
     @classmethod
     def _validate_method_cards(cls, v: list[str]) -> list[str]:
-        if len(v) > 10:
-            raise ValueError("At most 10 method_cards allowed per run")
+        if len(v) > MAX_METHOD_CARDS:
+            raise ValueError(f"At most {MAX_METHOD_CARDS} method_cards allowed per run")
         for cid in v:
-            if not _METHOD_CARD_RE.match(cid):
+            if not METHOD_CARD_ID_RE.match(cid):
                 raise ValueError(f"Invalid method_card id (must be allowlisted id): {cid!r}")
         return v
 
@@ -65,6 +63,17 @@ class ApprovalDecisionRequest(_StrictBody):
     scope_paths: list[str] | None = None
     note: str = ""
     # Note: decided_by is intentionally NOT accepted from clients (strictly derived from auth principal).
+
+
+class CreatePrecedentRequest(_StrictBody):
+    workspace_root: str
+    tool_name: str
+    path_scope: str
+    max_risk_level: Literal["P1", "P2"]
+    approved: bool
+    reasoning: str = ""
+    expires_at: float | None = None
+    # Note: source and requires_clean are strictly server-controlled (human_approved, requires_clean=1).
 
 
 def _engine(request: Request) -> SymphonyEngine:
@@ -321,8 +330,56 @@ async def get_run_telemetry(run_id: str, request: Request) -> dict[str, Any]:
         raise _handle_engine_error(exc) from exc
 
 
+@router.get("/precedents")
+async def list_precedents(
+    request: Request,
+    workspace_root: str | None = Query(default=None),
+    source: Annotated[PrecedentSource | None, Query()] = None,
+    include_expired: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    try:
+        items = await _engine(request).list_precedents(
+            workspace_root=workspace_root,
+            source=source,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
+        )
+        return {"precedents": items, "limit": limit, "offset": offset}
+    except EngineError as exc:
+        raise _handle_engine_error(exc) from exc
+
+
+@router.post("/precedents", status_code=201)
+async def create_precedent(body: CreatePrecedentRequest, request: Request) -> dict[str, Any]:
+    try:
+        return await _engine(request).create_human_precedent(
+            workspace_root=body.workspace_root,
+            tool_name=body.tool_name,
+            path_scope=body.path_scope,
+            max_risk_level=body.max_risk_level,
+            approved=body.approved,
+            principal=_principal(request),
+            reasoning=body.reasoning,
+            expires_at=body.expires_at,
+        )
+    except EngineError as exc:
+        raise _handle_engine_error(exc) from exc
+
+
+@router.delete("/precedents/{precedent_id}")
+async def revoke_precedent(precedent_id: str, request: Request) -> dict[str, Any]:
+    try:
+        return await _engine(request).revoke_precedent(precedent_id)
+    except EngineError as exc:
+        raise _handle_engine_error(exc) from exc
+
+
 __all__ = [
     "ApprovalDecisionRequest",
+    "CreatePrecedentRequest",
     "CreateRunRequest",
     "CreateSessionRequest",
     "HandoffCleanRequest",

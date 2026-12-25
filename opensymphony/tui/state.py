@@ -64,6 +64,12 @@ class WorkerTrack:
     def append_text(self, text: str) -> None:
         if not text:
             return
+        if len(text) >= MAX_TRACK_CHARS:
+            self.chunks.clear()
+            tail = text[-MAX_TRACK_CHARS:]
+            self.chunks.append(tail)
+            self._total_chars = len(tail)
+            return
         self.chunks.append(text)
         self._total_chars += len(text)
         while self._total_chars > MAX_TRACK_CHARS and self.chunks:
@@ -287,6 +293,20 @@ class TUIState:
                 self.pending_approvals[aid]["shield_findings"] = payload.get("findings") or []
                 self.pending_approvals[aid]["status"] = next_st
             self.timeline.append(("judge", f"Judge ({judge_role}) -> {verdict} ({next_st})"))
+            return True
+
+        if etype == "run.method_cards_resolved":
+            resolved = [sanitize_terminal_text(x) for x in (payload.get("resolved") or [])]
+            missing = [sanitize_terminal_text(x) for x in (payload.get("missing") or [])]
+            self.timeline.append(
+                ("run", f"Method cards resolved={resolved} missing={missing}")
+            )
+            return True
+
+        if etype == "run.soft_lint":
+            findings = payload.get("findings") or []
+            count = len(findings) if isinstance(findings, list) else 0
+            self.timeline.append(("warn", f"Soft lint reported {count} finding(s)"))
             return True
 
         return True

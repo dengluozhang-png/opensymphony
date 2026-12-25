@@ -20,10 +20,19 @@ from ..config import (
     default_trusted_config_path,
     load_and_merge_project_config,
 )
+from ..extensions import (
+    MAX_METHOD_CARDS,
+    METHOD_CARD_ID_RE,
+    MethodCardProvider,
+    SoftLintHook,
+    resolve_method_cards_context,
+    run_soft_lint_hooks,
+)
 from ..governance import (
     ApprovalManager,
     BudgetTracker,
     ExecutionGate,
+    PrecedentError,
     PrecedentStore,
     RunRuntimeState,
     TaintEngine,
@@ -41,7 +50,6 @@ from .scout_runner import ScoutSubprocessRunner
 from .worker import run_isolated_judge, run_worker_loop
 
 _ROLE_SHORTHAND_RE = re.compile(r"^@(scout|crit|shield|plan)\s+(.+)$", re.DOTALL)
-_METHOD_CARD_ID_RE = re.compile(r"^[a-z0-9_:/-]{1,64}$")
 MAX_HANDOFF_PROMPT_BYTES = 16 * 1024
 MAX_RUN_PROMPT_BYTES = 64 * 1024
 
@@ -64,12 +72,16 @@ class SymphonyEngine:
         llm_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
         scout_runner: ScoutSubprocessRunner | None = None,
         use_scout_subprocess: bool = True,
+        method_card_provider: MethodCardProvider | None = None,
+        soft_lint_hooks: list[SoftLintHook] | None = None,
     ) -> None:
         self.config = config
         self.strict_startup = strict_startup
         self.state_dir = config.resolved_state_dir()
         self.db_path = self.state_dir / "symphony.db"
         self.config_path = (config_path or default_trusted_config_path()).resolve()
+        self.method_card_provider = method_card_provider
+        self.soft_lint_hooks: list[SoftLintHook] = list(soft_lint_hooks or [])
 
         from ..server.sse import EventBroker
 
@@ -122,7 +134,6 @@ class SymphonyEngine:
         if self._started:
             return
         await self.storage.start()
-        await self.storage.reconcile_orphans_on_startup()
         await self.precedents.seed_policy_precedents(self.config.governance.policy_precedents)
         self._started = True
 
@@ -392,11 +403,12 @@ class SymphonyEngine:
         fail_fast: bool = False,
         method_cards: list[str] | None = None,
     ) -> dict[str, Any]:
-        for card_id in method_cards or []:
-            if not _METHOD_CARD_ID_RE.match(card_id):
+        requested_cards = list(method_cards or [])
+        if len(requested_cards) > MAX_METHOD_CARDS:
+            raise EngineError(f"At most {MAX_METHOD_CARDS} method_cards allowed per run", 400)
+        for card_id in requested_cards:
+            if not METHOD_CARD_ID_RE.match(card_id):
                 raise EngineError(f"Invalid method_card id: {card_id!r}", 400)
-        if len(method_cards or []) > 10:
-            raise EngineError("At most 10 method_cards allowed per run", 400)
 
         entry_role = role or "worker"
         clean_prompt = prompt or ""
@@ -432,6 +444,17 @@ class SymphonyEngine:
                     raise EngineError(str(exc), 503) from exc
         else:
             raise EngineError(f"Unsupported run kind: {kind!r}", 400)
+
+        card_context = ""
+        card_resolution: dict[str, list[str]] | None = None
+        if requested_cards:
+            try:
+                card_context, resolved_ids, missing_ids = await resolve_method_cards_context(
+                    self.method_card_provider, requested_cards
+                )
+            except ValueError as exc:
+                raise EngineError(str(exc), 400) from exc
+            card_resolution = {"resolved": resolved_ids, "missing": missing_ids}
 
         # Serialize all in-flight Runs per Session (plan or build) and snapshot session inside lock.
         async with self._run_lock:
@@ -544,6 +567,8 @@ class SymphonyEngine:
                     fail_fast=fail_fast,
                     prior_messages=prior_messages,
                     prompt_exact_urls=prompt_urls,
+                    card_context=card_context,
+                    card_resolution=card_resolution,
                 )
             )
             self._active_tasks[rid] = task
@@ -562,12 +587,18 @@ class SymphonyEngine:
         fail_fast: bool,
         prior_messages: list[dict[str, Any]],
         prompt_exact_urls: frozenset[str],
+        card_context: str = "",
+        card_resolution: dict[str, list[str]] | None = None,
     ) -> None:
         pb = PrefixBuilder(
             workspace_header=f"Workspace trust: {run_state.workspace_trust}."
         )
         rid = run_state.run_id
         try:
+            if card_resolution is not None:
+                await self.storage.emit_events(
+                    [(rid, "", "run.method_cards_resolved", card_resolution)]
+                )
             if kind == "single":
                 rcfg = self.config.roles[entry_role]
                 wid = f"w_{uuid.uuid4().hex[:10]}"
@@ -584,6 +615,7 @@ class SymphonyEngine:
                     budget=self.budget,
                     prefix_builder=pb,
                     prior_messages=prior_messages,
+                    task_context=card_context,
                     initial_taint_ids=frozenset(run_state.tainted_ids),
                     prompt_exact_urls=prompt_exact_urls,
                 )
@@ -612,6 +644,7 @@ class SymphonyEngine:
                         privileged_data_accessed=run_state.privileged_data_accessed,
                         parent=run_state,
                     )
+                    combined_ctx = "\n\n".join(p for p in (card_context, task_ctx) if p.strip())
                     out, nt, _ph = await run_worker_loop(
                         worker_id=wid,
                         role_name=spec.role,
@@ -624,7 +657,7 @@ class SymphonyEngine:
                         gate=self.gate,
                         budget=self.budget,
                         prefix_builder=pb,
-                        task_context=task_ctx,
+                        task_context=combined_ctx,
                         untrusted_blocks=untrusted_blocks,
                         initial_taint_ids=merged_taints,
                         prompt_exact_urls=extract_exact_urls(spec.prompt),
@@ -647,6 +680,21 @@ class SymphonyEngine:
                     merged_final.update(r.taint_ids)
                 run_state.tainted_ids.update(merged_final)
                 final_taints = frozenset(merged_final)
+
+            if self.soft_lint_hooks:
+                changed_paths = await self._collect_changed_paths(rid)
+                findings = await run_soft_lint_hooks(
+                    self.soft_lint_hooks,
+                    run_id=rid,
+                    workspace_root=run_state.workspace_root,
+                    output_text=out_text,
+                    changed_paths=changed_paths,
+                )
+                if findings:
+                    safe_findings = self.storage.redactor.sanitize_value(findings)
+                    await self.storage.emit_events(
+                        [(rid, "", "run.soft_lint", {"findings": safe_findings})]
+                    )
 
             now = time.time()
             safe_out = self.storage.sanitize_text(out_text)
@@ -898,6 +946,91 @@ class SymphonyEngine:
             "taint_provenance": [dict(r) for r in taint_rows],
         }
 
+    async def _collect_changed_paths(self, run_id: str) -> list[str]:
+        rows = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT params_preview FROM tool_calls "
+                "WHERE run_id=? AND decision IN ('allow', 'approved', 'scoped_approved') "
+                "AND tool_name IN ('file_write', 'file_edit', 'file_delete') "
+                "ORDER BY id ASC",
+                (run_id,),
+            ).fetchall()
+        )
+        seen: set[str] = set()
+        out: list[str] = []
+        for r in rows:
+            try:
+                parsed = json.loads(r["params_preview"])
+            except (ValueError, TypeError):
+                continue
+            p = parsed.get("path") if isinstance(parsed, dict) else None
+            if isinstance(p, str) and p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    async def create_human_precedent(
+        self,
+        *,
+        workspace_root: str,
+        tool_name: str,
+        path_scope: str,
+        max_risk_level: str,
+        approved: bool,
+        principal: Principal,
+        reasoning: str = "",
+        expires_at: float | None = None,
+    ) -> dict[str, Any]:
+        resolved_ws, _ = self._validate_workspace_root(workspace_root, None)
+        entry = self.registry.get(tool_name)
+        if entry is None:
+            raise EngineError(f"Unknown or unregistered tool: {tool_name!r}", 400)
+        _tool, manifest = entry
+        try:
+            rec = await self.precedents.create_human_precedent(
+                workspace_root=str(resolved_ws),
+                tool_name=tool_name,
+                path_scope=path_scope,
+                max_risk_level=max_risk_level,  # type: ignore[arg-type]
+                approved=approved,
+                principal=principal,
+                reasoning=reasoning,
+                expires_at=expires_at,
+                tool_side_effect=manifest.side_effect,
+            )
+            return rec.to_dict()
+        except PrecedentError as exc:
+            raise EngineError(str(exc), exc.status_code) from exc
+
+    async def list_precedents(
+        self,
+        *,
+        workspace_root: str | None = None,
+        source: str | None = None,
+        include_expired: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        ws_filter: str | None = None
+        if workspace_root is not None:
+            resolved_ws, _ = self._validate_workspace_root(workspace_root, None)
+            ws_filter = str(resolved_ws)
+        items = await self.precedents.list_precedents(
+            workspace_root=ws_filter,
+            source=source,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
+        )
+        return [r.to_dict() for r in items]
+
+    async def revoke_precedent(self, precedent_id: str) -> dict[str, Any]:
+        try:
+            await self.precedents.revoke_precedent(precedent_id)
+            return {"id": precedent_id, "revoked": True}
+        except PrecedentError as exc:
+            raise EngineError(str(exc), exc.status_code) from exc
+
     def status_summary(self) -> dict[str, Any]:
         from .. import HONEST_SECURITY_BOUNDARIES, __version__
 
@@ -915,6 +1048,11 @@ class SymphonyEngine:
                 for name, r in self.config.roles.items()
             },
             "active_runs_count": len(self._active_runs),
+            "extensions": {
+                "method_card_provider": self.method_card_provider is not None,
+                "soft_lint_hooks_count": len(self.soft_lint_hooks),
+                "human_precedents_enabled": True,
+            },
             "honest_security_boundaries": list(HONEST_SECURITY_BOUNDARIES),
         }
 

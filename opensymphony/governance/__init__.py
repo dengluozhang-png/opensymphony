@@ -11,7 +11,7 @@ from .approval import (
 from .budget import BudgetReservation, BudgetTracker
 from .gate import ExecutionGate, RunRuntimeState, ShieldReviewerFn
 from .manifest import BUILTIN_MANIFESTS, ToolManifest, ToolRegistry, create_default_registry
-from .precedent import PrecedentMatch, PrecedentStore
+from .precedent import PrecedentError, PrecedentMatch, PrecedentRecord, PrecedentStore
 from .taint import PolicyAction, TaintEngine, decide_policy, extract_exact_urls, normalize_exact_url
 
 __all__ = [
@@ -23,7 +23,9 @@ __all__ = [
     "BudgetTracker",
     "ExecutionGate",
     "PolicyAction",
+    "PrecedentError",
     "PrecedentMatch",
+    "PrecedentRecord",
     "PrecedentStore",
     "RunRuntimeState",
     "ShieldReviewerFn",

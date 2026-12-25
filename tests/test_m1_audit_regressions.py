@@ -822,17 +822,29 @@ async def test_precedent_idempotent_deny_p0_normalization_and_ignores_human(tmp_
     count = await db.read(lambda c: c.execute("SELECT COUNT(*) FROM precedents").fetchone()[0])
     assert count == 2
 
-    # Inject a human_approved row -> MUST be ignored in M1.
+    # Inject auto_observed (MUST be ignored) and human_approved (clean P1 only; never TAINTED or P0).
     await db.write_tx(
-        lambda c: c.execute(
-            "INSERT INTO precedents (id, source, workspace_root, tool_name, path_scope, "
-            "max_risk_level, requires_clean, approved, conditions_json, reasoning, created_at) "
-            "VALUES ('hum_1', 'human_approved', ?, 'file_write', 'human/', 'P1', 1, 1, '{}', 'hi', 0)",
-            (str(ws.resolve()).casefold(),),
+        lambda c: (
+            c.execute(
+                "INSERT INTO precedents (id, source, workspace_root, tool_name, path_scope, "
+                "max_risk_level, requires_clean, approved, conditions_json, reasoning, created_at) "
+                "VALUES ('auto_1', 'auto_observed', ?, 'file_write', 'auto/', 'P1', 1, 1, '{}', 'auto', 0)",
+                (str(ws.resolve()).casefold(),),
+            ),
+            c.execute(
+                "INSERT INTO precedents (id, source, workspace_root, tool_name, path_scope, "
+                "max_risk_level, requires_clean, approved, conditions_json, reasoning, created_at) "
+                "VALUES ('hum_1', 'human_approved', ?, 'file_write', 'human/', 'P1', 1, 1, '{}', 'hi', 0)",
+                (str(ws.resolve()).casefold(),),
+            ),
         )
     )
     ws_key = WorkspacePathGuard(ws).workspace_root_key
-    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P1", tainted=False) is None
+    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="auto/a.txt", effective_risk="P1", tainted=False) is None
+    hum_clean = await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P1", tainted=False)
+    assert hum_clean is not None and hum_clean.source == "human_approved" and hum_clean.approved is True
+    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P1", tainted=True) is None
+    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P0", tainted=False) is None
 
     # DENY applies even on P0 and TAINTED!
     m_deny = await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="secret/pyproject.toml", effective_risk="P0", tainted=True)
