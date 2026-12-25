@@ -46,11 +46,16 @@ def _is_url_loopback(url: str) -> bool:
     if host == "localhost":
         try:
             infos = socket.getaddrinfo(host, parsed.port or None, type=socket.SOCK_STREAM)
-        except socket.gaierror:
-            return True
-        return all(
-            ipaddress.ip_address(info[4][0].split("%", 1)[0]).is_loopback for info in infos
-        )
+        except OSError:
+            return False
+        if not infos:
+            return False
+        try:
+            return all(
+                ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]).is_loopback for info in infos
+            )
+        except ValueError:
+            return False
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:

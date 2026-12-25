@@ -239,7 +239,10 @@ def _format_hook_error(
 def _normalize_finding(
     item: Any, *, redact_fn: Callable[[str], str] | None
 ) -> dict[str, Any]:
-    rule_id = str(item.rule_id)[:80]
+    rule_id = str(item.rule_id)
+    if redact_fn is not None:
+        rule_id = redact_fn(rule_id)
+    rule_id = rule_id[:80]
     severity = item.severity if item.severity in ("info", "warn", "error") else "warn"
     message = str(item.message)
     if redact_fn is not None:

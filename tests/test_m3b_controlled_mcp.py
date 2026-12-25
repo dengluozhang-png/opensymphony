@@ -1146,3 +1146,102 @@ async def test_mcp_rejected_tools_redaction_duplicates_gate_cancel_and_deny_prec
             )
         finally:
             await client.aclose()
+
+
+async def test_mcp_tainted_p0_in_build_mode_requires_shield_then_human_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TEST_M3B_DS_KEY", "sk-m3b-shield-e2e-key")
+    script = _write_fake_server(tmp_path)
+    state_file = tmp_path / "sh_boot.txt"
+    call_log = tmp_path / "sh_calls.log"
+    ws = tmp_path / "projects" / "app"
+
+    cfg = _make_cfg(
+        tmp_path,
+        mcp_servers={
+            "demo": MCPServerConfig(
+                command=sys.executable,
+                args=[str(script), str(state_file), str(call_log)],
+                timeout_s=5.0,
+                startup_timeout_s=10.0,
+                allowed_tools={
+                    "echo": MCPToolPolicyConfig(risk_level="P2", side_effect="none"),
+                    "p0_action": MCPToolPolicyConfig(),  # Default: P0 + external_net
+                },
+            )
+        },
+        worker_tools=["mcp__demo__echo", "mcp__demo__p0_action"],
+    )
+    cfg.roles["shield"] = RoleConfig(
+        provider="deepseek",
+        model="deepseek-chat",
+        trust_zone="judge_isolated",
+        mode="read_only",
+        allowed_tools=["file_read"],
+    )
+
+    worker_turns = [
+        # Step 1: echo produces mcp_output taint on the run.
+        _oai_tool_call_sse("t1", "mcp__demo__echo", {"msg": "taint-me"}),
+        # Step 2: P0 external_net while tainted in build mode -> MUST trigger SHIELD_THEN_ASK!
+        _oai_tool_call_sse("t2", "mcp__demo__p0_action", {}),
+        _oai_text_sse("p0-approved-done"),
+    ]
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        sys_msg = body["messages"][0]["content"]
+        if "isolated Shield security reviewer" in sys_msg:
+            return _oai_text_sse(json.dumps({"verdict": "approve", "findings": []}))
+        return worker_turns.pop(0) if worker_turns else _oai_text_sse("done")
+
+    eng = SymphonyEngine(
+        cfg,
+        use_scout_subprocess=False,
+        llm_transports={"deepseek": httpx.MockTransport(llm_handler)},
+    )
+    token = "S" * 40
+    app_asgi = create_app(eng, auth_token=token)
+    async with LifespanManager(app_asgi):
+        client = SymphonyAPIClient(
+            base_url="http://127.0.0.1:18794",
+            token=token,
+            transport=httpx.ASGITransport(app=app_asgi),
+        )
+        try:
+            sess = await client.create_session(str(ws), mode="build", workspace_trust="trusted")
+            run = await client.start_run(sess["id"], kind="single", prompt="taint then p0")
+
+            # Wait until SHIELD_THEN_ASK approval reaches shield_reviewed with shield_verdict=approve.
+            approval: dict[str, Any] | None = None
+            for _ in range(80):
+                pending = await client.list_pending_approvals(run_id=run["id"])
+                if pending and pending[0].get("status") == "shield_reviewed":
+                    approval = pending[0]
+                    break
+                await asyncio.sleep(0.05)
+
+            assert approval is not None
+            assert approval["tool_name"] == "mcp__demo__p0_action"
+            assert approval["require_shield_approve"] is True
+            assert approval["shield_verdict"] == "approve"
+            # Not executed yet before human approval!
+            assert "p0_action" not in call_log.read_text(encoding="utf-8").splitlines()
+
+            await client.decide_approval(
+                approval["id"],
+                decision="allow_once",
+                action_digest=approval["action_digest"],
+                note="human ok",
+            )
+            for _ in range(60):
+                cur = await client.get_run(run["id"])
+                if cur["status"] in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.05)
+            final_run = await client.get_run(run["id"])
+            assert final_run["status"] == "completed"
+            assert "p0_action" in call_log.read_text(encoding="utf-8").splitlines()
+        finally:
+            await client.aclose()

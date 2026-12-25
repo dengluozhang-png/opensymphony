@@ -744,3 +744,84 @@ async def test_precedent_cross_principal_conflict_fail_closed_and_auto_observed_
         assert "auto_observed" in str(ao.value)
     finally:
         await eng.stop()
+
+
+async def test_dag_method_cards_cli_localhost_fail_closed_and_rule_id_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from opensymphony.cli import _is_url_loopback
+
+    with patch(
+        "opensymphony.cli.socket.getaddrinfo",
+        side_effect=socket.gaierror("dns failed"),
+    ):
+        assert _is_url_loopback("http://localhost:18792") is False
+
+    class SecretRuleLint:
+        async def lint(self, **_kw: Any):
+            return [
+                SoftLintFinding(
+                    rule_id="rule.sk-secret-rule-9999",
+                    severity="warn",
+                    message="ok",
+                )
+            ]
+
+    findings = await run_soft_lint_hooks(
+        [SecretRuleLint()],
+        run_id="r_rule",
+        workspace_root=tmp_path,
+        output_text="ok",
+        changed_paths=[],
+        redact_fn=lambda s: s.replace("sk-secret-rule-9999", "[REDACTED]"),
+    )
+    assert findings[0]["rule_id"] == "rule.[REDACTED]"
+
+    monkeypatch.setenv("TEST_M3A_DS_KEY", "sk-m3a-dag-cards-key")
+    ws = tmp_path / "projects" / "app"
+    cfg = _make_cfg(tmp_path)
+    provider = InMemoryMethodCardProvider(
+        [MethodCard(card_id="cf:dag/v1", title="DAG Card", content="Follow DAG rule X.")]
+    )
+    captured: list[dict[str, Any]] = []
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content.decode()))
+        return _oai_text_sse("node-ok")
+
+    eng = SymphonyEngine(
+        cfg,
+        use_scout_subprocess=False,
+        llm_transports={"deepseek": httpx.MockTransport(llm_handler)},
+        method_card_provider=provider,
+    )
+    token = "F" * 40
+    app_asgi = create_app(eng, auth_token=token)
+    async with LifespanManager(app_asgi):
+        client = SymphonyAPIClient(
+            base_url="http://127.0.0.1:18793",
+            token=token,
+            transport=httpx.ASGITransport(app=app_asgi),
+        )
+        try:
+            sess = await client.create_session(str(ws), mode="plan", workspace_trust="trusted")
+            run = await client.start_run(
+                sess["id"],
+                kind="dag",
+                dag_nodes=[
+                    {"id": "n1", "role": "worker", "prompt": "step 1", "depends_on": []},
+                    {"id": "n2", "role": "worker", "prompt": "step 2", "depends_on": ["n1"]},
+                ],
+                method_cards=["cf:dag/v1"],
+            )
+            for _ in range(60):
+                if (await client.get_run(run["id"]))["status"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
+            assert (await client.get_run(run["id"]))["status"] == "completed"
+            assert len(captured) == 2
+            for req in captured:
+                assert "Follow DAG rule X." not in req["messages"][0]["content"]
+                assert "Follow DAG rule X." in req["messages"][-1]["content"]
+        finally:
+            await client.aclose()

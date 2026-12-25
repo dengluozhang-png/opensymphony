@@ -105,7 +105,7 @@ class PrecedentStore:
 
         def _seed(conn: sqlite3.Connection) -> None:
             for p in policies:
-                ws_norm = normalize_key(str(Path(p.workspace_root).resolve())).rstrip("/")
+                ws_norm = _normalize_ws_root(p.workspace_root)
                 scope_norm = normalize_precedent_scope(p.path_scope)
                 pid = (
                     "pol_"
@@ -359,7 +359,8 @@ class PrecedentStore:
         tainted: bool,
     ) -> PrecedentMatch | None:
         now = time.time()
-        ws_key = normalize_key(workspace_root_key).rstrip("/")
+        raw_ws = normalize_key(workspace_root_key)
+        ws_key = raw_ws.rstrip("/") or raw_ws
         rel_key = normalize_key(rel_path).lstrip("/")
 
         def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
