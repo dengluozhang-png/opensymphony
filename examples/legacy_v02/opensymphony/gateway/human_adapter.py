@@ -79,12 +79,19 @@ class HumanAdapter:
         intent = "other"
 
         if self.intent_bridge:
+            strategy = self._resolve_ambiguity_strategy(target_agent)
             try:
                 # P1-3: use parse_async if it's a real async method
                 if hasattr(self.intent_bridge, 'parse_async') and inspect.iscoroutinefunction(self.intent_bridge.parse_async):
-                    intent_result = await self.intent_bridge.parse_async(message)
+                    if strategy != "balanced":
+                        intent_result = await self.intent_bridge.parse_async(message, ambiguity_strategy=strategy)
+                    else:
+                        intent_result = await self.intent_bridge.parse_async(message)
                 else:
-                    intent_result = self.intent_bridge.parse(message)
+                    if strategy != "balanced":
+                        intent_result = self.intent_bridge.parse(message, ambiguity_strategy=strategy)
+                    else:
+                        intent_result = self.intent_bridge.parse(message)
                 confidence = intent_result.confidence
                 intent = intent_result.intent
             except Exception as e:
@@ -104,10 +111,32 @@ class HumanAdapter:
         agent = None
         if target_agent:
             agent = self.kernel.get_agent(target_agent)
+            if not agent:
+                # Also match target_agent as a soul ID (per docstring), skipping non-runnable agents
+                from ..agents.agent import AgentStatus
+                runnable = (AgentStatus.INIT, AgentStatus.ACTIVE, AgentStatus.IDLE)
+                agents_dict = getattr(self.kernel, "_agents", {})
+                if isinstance(agents_dict, dict):
+                    for a in agents_dict.values():
+                        status = getattr(a, "status", None)
+                        if (
+                            getattr(a, "soul", None)
+                            and a.soul.id == target_agent
+                            and (status is None or status in runnable)
+                        ):
+                            agent = a
+                            break
+                if not agent:
+                    souls = getattr(self.kernel, "_souls", {})
+                    if isinstance(souls, dict) and target_agent in souls:
+                        try:
+                            agent = self.kernel.create_agent(soul_id=target_agent)
+                        except Exception as e:
+                            logger.error(f"Failed to create agent for soul '{target_agent}': {e}")
 
         if not agent:
             # P0-3: Prefer default/themis soul, then any available
-            agents_dict = getattr(self.kernel, '_agents', {})
+            agents_dict = getattr(self.kernel, "_agents", {})
             if isinstance(agents_dict, dict) and agents_dict:
                 # Try to find a default agent first
                 for preferred_id in ("default", "themis"):
@@ -121,7 +150,7 @@ class HumanAdapter:
                     agent = next(iter(agents_dict.values()))
             else:
                 # Fallback: create agent only if we have a soul to give it
-                souls = getattr(self.kernel, '_souls', {})
+                souls = getattr(self.kernel, "_souls", {})
                 if souls:
                     # P0-3: Prefer default, then themis, then first available
                     soul_id = None
@@ -192,6 +221,52 @@ class HumanAdapter:
             "agent_id": agent.id,
             "status": "completed",
         }
+
+    def _resolve_ambiguity_strategy(self, target_agent: str | None) -> str:
+        """Look up the ambiguity_strategy of the target agent/soul without side effects."""
+        from ..agents.soul import resolve_ambiguity_strategy
+
+        soul = None
+        if target_agent:
+            agent = self.kernel.get_agent(target_agent)
+            if agent and getattr(agent, "soul", None):
+                soul = agent.soul
+            else:
+                agents_dict = getattr(self.kernel, "_agents", {})
+                if isinstance(agents_dict, dict):
+                    for a in agents_dict.values():
+                        if getattr(a, "soul", None) and a.soul.id == target_agent:
+                            soul = a.soul
+                            break
+                if soul is None:
+                    souls = getattr(self.kernel, "_souls", {})
+                    if isinstance(souls, dict) and target_agent in souls:
+                        soul = souls[target_agent]
+        if soul is None:
+            agents_dict = getattr(self.kernel, "_agents", {})
+            if isinstance(agents_dict, dict) and agents_dict:
+                for preferred_id in ("default", "themis"):
+                    for a in agents_dict.values():
+                        if getattr(a, "soul", None) and a.soul.id == preferred_id:
+                            soul = a.soul
+                            break
+                    if soul is not None:
+                        break
+                if soul is None:
+                    first_agent = next(iter(agents_dict.values()))
+                    soul = getattr(first_agent, "soul", None)
+            else:
+                souls = getattr(self.kernel, "_souls", {})
+                if isinstance(souls, dict) and souls:
+                    for preferred_id in ("default", "themis"):
+                        if preferred_id in souls:
+                            soul = souls[preferred_id]
+                            break
+                    if soul is None:
+                        soul = next(iter(souls.values()))
+        if soul is None:
+            return "balanced"
+        return resolve_ambiguity_strategy(soul)
 
     def _log_audit(self, user_id: str, message: str, intent: str,
                    confidence: float, status: str) -> None:

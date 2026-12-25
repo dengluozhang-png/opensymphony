@@ -25,6 +25,8 @@
 
 # ── Validation rules ──
 
+from .soul import VALID_AMBIGUITY_STRATEGIES
+
 SOUL_SPEC_V1_FIELDS = {
     "id": {"type": str, "required": True, "max_length": 64},
     "name": {"type": str, "required": True, "max_length": 128},
@@ -34,6 +36,7 @@ SOUL_SPEC_V1_FIELDS = {
     "values": {"type": list, "required": False, "item_type": str, "max_items": 10},
     "veto_conditions": {"type": list, "required": False, "item_type": str, "max_items": 10},
     "tools_whitelist": {"type": list, "required": False, "item_type": str, "max_items": 20},
+    "ambiguity_strategy": {"type": str, "required": False, "max_length": 32},
 }
 
 
@@ -71,6 +74,13 @@ def validate_soul_yaml(data: dict) -> tuple[list[str], list[str]]:
                     if not isinstance(item, spec["item_type"]):
                         errors.append(f"Field '{field_name}[{i}]' must be {spec['item_type'].__name__}")
 
+    # Validate ambiguity_strategy enum value when supplied
+    strategy = data.get("ambiguity_strategy")
+    if isinstance(strategy, str) and strategy not in VALID_AMBIGUITY_STRATEGIES:
+        errors.append(
+            f"Field 'ambiguity_strategy' must be one of {sorted(VALID_AMBIGUITY_STRATEGIES)}, got '{strategy}'"
+        )
+
     # Quality warnings
     tf = data.get("thinking_framework", "")
     if isinstance(tf, str) and len(tf) < 50:
@@ -97,6 +107,7 @@ def soul_to_yaml_dict(soul) -> dict:
         "values": soul.values,
         "veto_conditions": soul.veto_conditions,
         "tools_whitelist": soul.tools_whitelist,
+        "ambiguity_strategy": soul.ambiguity_strategy,
     }
 
 

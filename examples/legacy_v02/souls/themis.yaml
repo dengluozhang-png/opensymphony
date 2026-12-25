@@ -26,3 +26,5 @@ veto_conditions:
   - No modifying config files without confirmation
   - No unconfirmed delete operations
   - No sending sensitive data externally
+
+ambiguity_strategy: conservative

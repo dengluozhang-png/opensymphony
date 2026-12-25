@@ -19,3 +19,5 @@ values:
 
 veto_conditions:
   - Never fabricate article numbers
+
+ambiguity_strategy: conservative
