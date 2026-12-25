@@ -16,19 +16,26 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..config import MCPServerConfig, _is_forbidden_mcp_env_key
-from .schema_validator import compute_tool_schema_sha256
+from .schema_validator import MCPValidationError, compute_tool_schema_sha256
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_MESSAGE_BYTES = 256 * 1024
 MAX_STDERR_BYTES = 8192
 MAX_TOOLS_LIST_PAGES = 4
 MAX_TOOLS_LIST_COUNT = 256
+MAX_BG_REJECT_TASKS = 16
+MAX_SERVER_REQUESTS_BEFORE_KILL = 64
+CANCEL_NOTIFY_TIMEOUT_S = 0.5
 CIRCUIT_WINDOW_S = 60.0
 
 _POSIX_BASE_ENV = ("PATH", "LANG", "LC_ALL")
 _WINDOWS_BASE_ENV = ("PATH", "SYSTEMROOT", "COMSPEC")
 
 MCPServerState = Literal["stopped", "starting", "ready", "degraded", "error"]
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant rejected: {token!r}")
 
 
 class MCPError(Exception):
@@ -48,9 +55,27 @@ class MCPCircuitOpenError(MCPError):
 
 
 def _build_mcp_env(config: MCPServerConfig, isolated_tmpdir: Path) -> dict[str, str]:
-    """Construct a minimal scrubbed environment + explicitly allowlisted MCP credentials."""
+    """Construct a minimal scrubbed environment + explicitly allowlisted MCP credentials.
+
+    Sandbox-reserved keys (HOME, TMPDIR/TEMP/TMP/USERPROFILE, PATH, PYTHONUTF8) are applied
+    LAST so user config can never override sandbox isolation.
+    """
+    env: dict[str, str] = {}
+    for key in config.env_passthrough:
+        if _is_forbidden_mcp_env_key(key):
+            raise MCPError(f"Forbidden environment variable: {key!r}")
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+
+    for key, val in config.env_static.items():
+        if _is_forbidden_mcp_env_key(key):
+            raise MCPError(f"Forbidden environment variable: {key!r}")
+        env[key] = val
+
     tmp_str = str(isolated_tmpdir)
-    env: dict[str, str] = {"PYTHONUTF8": "1", "HOME": tmp_str}
+    env["PYTHONUTF8"] = "1"
+    env["HOME"] = tmp_str
     if sys.platform == "win32":
         for key in _WINDOWS_BASE_ENV:
             val = os.environ.get(key)
@@ -65,18 +90,6 @@ def _build_mcp_env(config: MCPServerConfig, isolated_tmpdir: Path) -> dict[str, 
             if val:
                 env[key] = val
         env["TMPDIR"] = tmp_str
-
-    for key in config.env_passthrough:
-        if _is_forbidden_mcp_env_key(key):
-            raise MCPError(f"Forbidden environment variable: {key!r}")
-        val = os.environ.get(key)
-        if val is not None:
-            env[key] = val
-
-    for key, val in config.env_static.items():
-        if _is_forbidden_mcp_env_key(key):
-            raise MCPError(f"Forbidden environment variable: {key!r}")
-        env[key] = val
 
     return env
 
@@ -104,7 +117,8 @@ class StdioMCPClient:
     - Never uses ``shell=True``; spawns with ``create_subprocess_exec`` and scrubbed env.
     - Runs in an isolated per-server temporary working directory (never the user workspace).
     - Bounds every stdout JSON-RPC line to ``MAX_MCP_MESSAGE_BYTES`` and kills on overflow.
-    - Rejects all server-initiated RPC requests (e.g. ``sampling/createMessage``).
+    - Rejects all server-initiated RPC requests (e.g. ``sampling/createMessage``) with bounds.
+    - Bounds stdin writes/drains by timeout and kills on stalled write to prevent deadlocks.
     - Never auto-retries a sent ``tools/call`` request on timeout or crash.
     - Re-verifies frozen ``schema_sha256`` fingerprints on any controlled process restart.
     """
@@ -124,6 +138,7 @@ class StdioMCPClient:
         self._tmpdir: Path | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[None]] = set()
         self._write_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._in_flight_sem = asyncio.Semaphore(config.max_in_flight)
@@ -137,6 +152,7 @@ class StdioMCPClient:
         self._state: MCPServerState = "stopped"
         self._last_error = ""
         self._list_changed_ignored = 0
+        self._server_requests_rejected = 0
         self._expected_tool_hashes: dict[str, str] = {}
 
     @property
@@ -184,6 +200,7 @@ class StdioMCPClient:
         self._stopping = False
         self._state = "starting"
         self._last_error = ""
+        self._server_requests_rejected = 0
         tmpdir: Path | None = None
         try:
             resolved_cmd = self._resolve_command()
@@ -223,7 +240,11 @@ class StdioMCPClient:
             if not isinstance(init_res, dict):
                 raise MCPProtocolError("MCP initialize returned non-object result")
 
-            await self._send_notification("notifications/initialized", {})
+            await self._send_notification(
+                "notifications/initialized",
+                {},
+                timeout_s=self.config.startup_timeout_s,
+            )
             raw_tools = await self._list_tools_unlocked(timeout_s=self.config.startup_timeout_s)
             self._state = "ready"
             return raw_tools
@@ -260,7 +281,16 @@ class StdioMCPClient:
                 break
         return tools
 
-    async def _send_json_line(self, payload: dict[str, Any]) -> None:
+    def _spawn_bg_task(self, coro: Any) -> bool:
+        if len(self._bg_tasks) >= MAX_BG_REJECT_TASKS:
+            coro.close()
+            return False
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return True
+
+    async def _send_json_line(self, payload: dict[str, Any], *, timeout_s: float) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.returncode is not None:
             raise MCPError(f"MCP server {self.server_id!r} stdin is not available")
@@ -269,14 +299,49 @@ class StdioMCPClient:
         ).encode("utf-8")
         if len(encoded) > MAX_MCP_MESSAGE_BYTES:
             raise MCPProtocolError("Outgoing MCP message exceeds byte limit")
-        async with self._write_lock:
-            if proc.stdin.is_closing() or proc.returncode is not None:
-                raise MCPError(f"MCP server {self.server_id!r} stdin closed")
-            proc.stdin.write(encoded)
-            await proc.stdin.drain()
 
-    async def _send_notification(self, method: str, params: dict[str, Any]) -> None:
-        await self._send_json_line({"jsonrpc": "2.0", "method": method, "params": params})
+        wrote = False
+
+        async def _write_and_drain() -> None:
+            nonlocal wrote
+            async with self._write_lock:
+                if proc.stdin is None or proc.stdin.is_closing() or proc.returncode is not None:
+                    raise MCPError(f"MCP server {self.server_id!r} stdin closed")
+                wrote = True
+                proc.stdin.write(encoded)
+                await proc.stdin.drain()
+
+        try:
+            await asyncio.wait_for(_write_and_drain(), timeout=max(0.05, timeout_s))
+        except TimeoutError as exc:
+            if wrote:
+                # Partial/stalled write can corrupt the JSON-RPC stream; kill immediately.
+                _terminate_process_group(proc, force=True)
+                self._record_crash("MCP stdin write/drain timed out")
+                self._fail_all_pending(
+                    MCPTimeoutError(f"MCP stdin write timed out on {self.server_id!r}")
+                )
+            raise MCPTimeoutError(
+                f"MCP stdin write timed out after {timeout_s}s on {self.server_id!r}"
+            ) from exc
+
+    async def _send_notification(
+        self, method: str, params: dict[str, Any], *, timeout_s: float = CANCEL_NOTIFY_TIMEOUT_S
+    ) -> None:
+        await self._send_json_line(
+            {"jsonrpc": "2.0", "method": method, "params": params},
+            timeout_s=timeout_s,
+        )
+
+    async def _send_cancel_notification(self, req_id: int, reason: str) -> None:
+        try:
+            await self._send_notification(
+                "notifications/cancelled",
+                {"requestId": req_id, "reason": reason},
+                timeout_s=CANCEL_NOTIFY_TIMEOUT_S,
+            )
+        except (OSError, MCPError, ValueError, TypeError):
+            self._last_error = self._last_error or self._safe_error(f"cancel notify failed ({req_id})")
 
     async def _send_request(
         self, method: str, params: dict[str, Any], *, timeout_s: float
@@ -286,22 +351,28 @@ class StdioMCPClient:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
+        deadline = time.monotonic() + timeout_s
+        sent = False
         try:
             await self._send_json_line(
-                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+                timeout_s=max(0.05, deadline - time.monotonic()),
             )
-            msg = await asyncio.wait_for(fut, timeout=timeout_s)
+            sent = True
+            remaining = max(0.05, deadline - time.monotonic())
+            msg = await asyncio.wait_for(fut, timeout=remaining)
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
-            try:
-                await self._send_notification(
-                    "notifications/cancelled", {"requestId": req_id, "reason": "timeout"}
-                )
-            except (OSError, MCPError):
-                self._last_error = self._safe_error(f"timeout cancelling {method}")
+            if sent:
+                await self._send_cancel_notification(req_id, "timeout")
             raise MCPTimeoutError(
                 f"MCP request {method!r} on {self.server_id!r} timed out after {timeout_s}s"
             ) from exc
+        except asyncio.CancelledError:
+            self._pending.pop(req_id, None)
+            if sent and not self._stopping:
+                self._spawn_bg_task(self._send_cancel_notification(req_id, "cancelled"))
+            raise
         except BaseException:
             self._pending.pop(req_id, None)
             raise
@@ -343,6 +414,7 @@ class StdioMCPClient:
                 except asyncio.IncompleteReadError as exc:
                     if exc.partial:
                         if len(exc.partial) > MAX_MCP_MESSAGE_BYTES:
+                            _terminate_process_group(proc, force=True)
                             raise MCPProtocolError("MCP stdout message exceeded byte limit") from exc
                         self._handle_stdout_line(exc.partial)
                     break
@@ -361,6 +433,7 @@ class StdioMCPClient:
         except asyncio.CancelledError:
             return
         except MCPProtocolError as exc:
+            _terminate_process_group(proc, force=True)
             self._record_crash(str(exc))
             self._fail_all_pending(exc)
             return
@@ -378,7 +451,7 @@ class StdioMCPClient:
         if not text:
             return
         try:
-            msg = json.loads(text)
+            msg = json.loads(text, parse_constant=_reject_json_constant)
         except ValueError:
             return
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -389,7 +462,12 @@ class StdioMCPClient:
 
         # Reject ALL server-initiated RPC requests (e.g. sampling/createMessage, roots/list).
         if has_id and has_method:
-            asyncio.create_task(self._reject_server_request(msg["id"]))
+            self._server_requests_rejected += 1
+            if self._server_requests_rejected > MAX_SERVER_REQUESTS_BEFORE_KILL:
+                raise MCPProtocolError(
+                    f"MCP server {self.server_id!r} flooded server-initiated RPC requests"
+                )
+            self._spawn_bg_task(self._reject_server_request(msg["id"]))
             return
 
         # Handle notifications without mutating frozen tool schemas.
@@ -398,13 +476,18 @@ class StdioMCPClient:
                 self._list_changed_ignored += 1
             return
 
-        # Match JSON-RPC response to pending caller.
-        if has_id and isinstance(msg["id"], int):
+        # Match JSON-RPC response to pending caller (explicitly reject bool == 1/0).
+        if has_id and isinstance(msg["id"], int) and not isinstance(msg["id"], bool):
             fut = self._pending.pop(msg["id"], None)
             if fut is not None and not fut.done():
                 fut.set_result(msg)
 
     async def _reject_server_request(self, req_id: Any) -> None:
+        if not (
+            isinstance(req_id, str)
+            or (isinstance(req_id, int) and not isinstance(req_id, bool))
+        ):
+            return
         try:
             await self._send_json_line(
                 {
@@ -414,9 +497,10 @@ class StdioMCPClient:
                         "code": -32601,
                         "message": "Server-initiated MCP requests are disabled by OpenSymphony",
                     },
-                }
+                },
+                timeout_s=CANCEL_NOTIFY_TIMEOUT_S,
             )
-        except (OSError, MCPError):
+        except (OSError, MCPError, ValueError, TypeError):
             return
 
     async def _stderr_reader(self, proc: asyncio.subprocess.Process) -> None:
@@ -460,24 +544,39 @@ class StdioMCPClient:
                     f"MCP server {self.server_id!r} exceeded max_restarts ({self.config.max_restarts})"
                 )
             await self._teardown_process_unlocked()
-            raw_tools = await self._start_unlocked()
-            # Anti-rug-pull: verify all frozen tools still exist with identical schema hashes.
+            try:
+                raw_tools = await self._start_unlocked()
+            except Exception as exc:
+                self._record_crash(f"restart_failed:{type(exc).__name__}")
+                if self._state == "degraded":
+                    raise MCPCircuitOpenError(
+                        f"MCP server {self.server_id!r} exceeded max_restarts ({self.config.max_restarts})"
+                    ) from exc
+                raise
+
+            # Anti-rug-pull: reject duplicate tool names and verify all frozen schema hashes.
             if self._expected_tool_hashes:
                 seen_hashes: dict[str, str] = {}
+                duplicate_tools: set[str] = set()
                 for item in raw_tools:
                     tname = item.get("name")
-                    if isinstance(tname, str):
+                    if not isinstance(tname, str) or not tname:
+                        continue
+                    if tname in seen_hashes:
+                        duplicate_tools.add(tname)
+                        continue
+                    try:
                         seen_hashes[tname] = compute_tool_schema_sha256(
                             name=tname,
                             description=str(item.get("description") or ""),
                             input_schema=item.get("inputSchema"),
                         )
+                    except MCPValidationError:
+                        seen_hashes[tname] = ""
                 for expected_name, expected_hash in self._expected_tool_hashes.items():
-                    if seen_hashes.get(expected_name) != expected_hash:
+                    if expected_name in duplicate_tools or seen_hashes.get(expected_name) != expected_hash:
                         self._state = "degraded"
-                        self._last_error = (
-                            f"schema_drift_on_restart:{expected_name}"
-                        )
+                        self._last_error = f"schema_drift_on_restart:{expected_name}"
                         await self._teardown_process_unlocked()
                         raise MCPCircuitOpenError(
                             f"MCP server {self.server_id!r} changed tool schema on restart; blocked"
@@ -510,6 +609,14 @@ class StdioMCPClient:
     async def _teardown_process_unlocked(self) -> None:
         self._stopping = True
         self._fail_all_pending(MCPError(f"MCP server {self.server_id!r} stopped"))
+        bg = list(self._bg_tasks)
+        self._bg_tasks.clear()
+        for task in bg:
+            if not task.done():
+                task.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
+
         proc = self._proc
         self._proc = None
         if proc is not None:

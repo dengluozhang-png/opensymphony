@@ -446,10 +446,19 @@ class ExecutionGate:
             taint_escalation_enabled=self.gov_cfg.taint_escalation,
         )
 
+        precedent_rel_path = (
+            primary_rel_path
+            if primary_rel_path
+            else (
+                inv.tool_name
+                if not manifest.path_fields and inv.tool_name.startswith("mcp__")
+                else ""
+            )
+        )
         prec = await self.precedents.evaluate(
             workspace_root_key=path_guard.workspace_root_key,
             tool_name=inv.tool_name,
-            rel_path=primary_rel_path,
+            rel_path=precedent_rel_path,
             effective_risk=effective_risk,
             tainted=is_tainted,
         )

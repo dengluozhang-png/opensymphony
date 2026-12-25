@@ -16,7 +16,7 @@ MAX_MCP_ARGS_BYTES = 32768
 MAX_MCP_ARGS_DEPTH = 6
 
 _WS_CTRL_RE = re.compile(r"[\r\n\t]+")
-_OTHER_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_OTHER_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
 _DELIMITER_OPEN_RE = re.compile(
     r"(?i)<\s*(method_card\b|task_context\b|user_instruction\b|untrusted_data_|untrusted_artifact_)"
 )
@@ -37,7 +37,7 @@ def truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
 
 
 def sanitize_mcp_text(text: str, *, max_bytes: int = MAX_MCP_DESCRIPTION_BYTES) -> str:
-    """Strip control characters, escape delimiter tags, and bound UTF-8 byte length."""
+    """Strip control/BiDi characters, escape delimiter tags, and bound UTF-8 byte length."""
     cleaned = _WS_CTRL_RE.sub(" ", text)
     cleaned = _OTHER_CTRL_RE.sub("", cleaned).strip()
     cleaned = _DELIMITER_CLOSE_RE.sub(lambda m: m.group(0).replace("/", "\\/", 1), cleaned)
@@ -58,7 +58,17 @@ def compute_tool_schema_sha256(
         "description": description,
         "inputSchema": input_schema if isinstance(input_schema, dict) else {},
     }
-    return sha256_text(canonical_json(payload))
+    try:
+        serialized = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise MCPValidationError(f"MCP tool schema is not valid JSON: {exc}") from exc
+    return sha256_text(serialized)
 
 
 def _sanitize_schema_node(node: Any, *, depth: int) -> Any:
@@ -170,7 +180,10 @@ def _validate_against_schema(value: Any, schema: dict[str, Any], path: str) -> N
             f"Argument {path!r} does not match allowed types {expected_type!r}"
         )
 
-    if "enum" in schema and isinstance(schema["enum"], list) and value not in schema["enum"]:
+    if "enum" in schema and isinstance(schema["enum"], list) and not any(
+        isinstance(value, bool) == isinstance(allowed, bool) and value == allowed
+        for allowed in schema["enum"]
+    ):
         raise MCPValidationError(f"Argument {path!r} must be one of {schema['enum']!r}")
 
     if isinstance(value, str):

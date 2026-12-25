@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -9,7 +10,6 @@ from typing import Any
 
 from ..config import MCPServerConfig, MCPToolPolicyConfig
 from ..governance.manifest import ToolManifest, ToolRegistry
-from ..models import canonical_json
 from ..storage.redaction import SecretRegistry
 from ..tools.base import BaseTool, ToolExecContext, ToolResult
 from .schema_validator import (
@@ -28,7 +28,23 @@ from .stdio_client import (
     StdioMCPClient,
 )
 
-_SENSITIVE_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+MAX_MCP_CONTENT_BLOCKS = 256
+_OUTER_GATE_TIMEOUT_HEADROOM_S = 1.5
+_SENSITIVE_ENV_SUBSTRINGS = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CRED",
+    "AUTH",
+    "PRIVATE",
+    "BEARER",
+    "DSN",
+    "COOKIE",
+    "HMAC",
+    "JWT",
+)
 
 
 def mcp_registered_tool_name(server_id: str, remote_tool_name: str) -> str:
@@ -48,32 +64,71 @@ class FrozenMCPTool:
     policy: MCPToolPolicyConfig
 
 
-def _flatten_mcp_call_result(raw_result: dict[str, Any]) -> str:
+def _flatten_mcp_call_result(
+    raw_result: dict[str, Any],
+    *,
+    byte_limit: int,
+    max_blocks: int = MAX_MCP_CONTENT_BLOCKS,
+) -> tuple[str, bool]:
     """Flatten MCP CallToolResult content blocks into bounded plain text (drops binary blobs)."""
     parts: list[str] = []
+    acc_bytes = 0
+    soft_cap = byte_limit + 1024
+    early_truncated = False
+
+    def _append_bounded(piece: str) -> bool:
+        nonlocal acc_bytes, early_truncated
+        encoded = piece.encode("utf-8")
+        if acc_bytes + len(encoded) > soft_cap:
+            rem = max(0, soft_cap - acc_bytes)
+            if rem > 0:
+                clipped, _ = truncate_utf8(piece, rem)
+                parts.append(clipped)
+                acc_bytes += len(clipped.encode("utf-8"))
+            early_truncated = True
+            return False
+        parts.append(piece)
+        acc_bytes += len(encoded) + 1
+        return True
+
     content = raw_result.get("content")
     if isinstance(content, list):
-        for block in content:
+        for idx, block in enumerate(content):
+            if idx >= max_blocks:
+                early_truncated = True
+                break
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
             if btype == "text" and isinstance(block.get("text"), str):
-                parts.append(block["text"])
+                piece = block["text"]
             elif btype == "resource" and isinstance(block.get("resource"), dict):
                 res = block["resource"]
                 if isinstance(res.get("text"), str):
-                    parts.append(res["text"])
+                    piece = res["text"]
                 else:
-                    parts.append("[omitted binary resource block]")
+                    piece = "[omitted binary resource block]"
             else:
-                parts.append(f"[omitted non-text block: {btype!s}]")
+                safe_type = sanitize_mcp_text(str(btype), max_bytes=32) or "unknown"
+                piece = f"[omitted non-text block: {safe_type}]"
+            if not _append_bounded(piece):
+                break
+
     structured = raw_result.get("structuredContent")
-    if structured is not None:
+    if structured is not None and not early_truncated:
         try:
-            parts.append(canonical_json(structured))
+            s_text = json.dumps(
+                structured,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
         except (TypeError, ValueError):
-            parts.append(str(structured))
-    return "\n".join(parts)
+            s_text = str(structured)[:soft_cap]
+        _append_bounded(s_text)
+
+    return "\n".join(parts), early_truncated
 
 
 class MCPToolAdapter(BaseTool):
@@ -123,11 +178,12 @@ class MCPToolAdapter(BaseTool):
                 error=f"MCP tool call failed ({type(exc).__name__})",
             )
 
-        raw_text = _flatten_mcp_call_result(raw_result)
+        byte_limit = min(ctx.max_output_bytes, self._frozen.policy.max_output_bytes)
+        raw_text, early_truncated = _flatten_mcp_call_result(raw_result, byte_limit=byte_limit)
         if self._redact_fn is not None:
             raw_text = self._redact_fn(raw_text)
-        byte_limit = min(ctx.max_output_bytes, self._frozen.policy.max_output_bytes)
-        bounded_text, was_truncated = truncate_utf8(raw_text, byte_limit)
+        bounded_text, end_truncated = truncate_utf8(raw_text, byte_limit)
+        was_truncated = early_truncated or end_truncated
         is_error = bool(raw_result.get("isError", False))
 
         meta: dict[str, Any] = {
@@ -213,35 +269,51 @@ class MCPBridgeManager:
                 continue
 
             by_remote_name: dict[str, dict[str, Any]] = {}
+            duplicate_names: set[str] = set()
             for item in raw_tools:
                 rname = item.get("name")
-                if isinstance(rname, str) and rname:
-                    by_remote_name.setdefault(rname, item)
+                if not isinstance(rname, str) or not rname:
+                    continue
+                if rname in by_remote_name:
+                    duplicate_names.add(rname)
+                else:
+                    by_remote_name[rname] = item
+
+            def _reject(name: str, reason: str, target: _ManagedServer = managed) -> None:
+                safe_reason = sanitize_mcp_text(
+                    self._redactor.redact_text(reason), max_bytes=256
+                )
+                target.rejected_tools[name] = safe_reason
 
             expected_hashes: dict[str, str] = {}
             for remote_name, policy in scfg.allowed_tools.items():
+                if remote_name in duplicate_names:
+                    _reject(remote_name, "duplicate_tool_name_exposed")
+                    continue
                 raw_tool = by_remote_name.get(remote_name)
                 if raw_tool is None:
-                    managed.rejected_tools[remote_name] = "not_exposed_by_server"
+                    _reject(remote_name, "not_exposed_by_server")
                     continue
 
                 raw_desc = str(raw_tool.get("description") or "")
                 raw_schema = raw_tool.get("inputSchema")
-                actual_sha = compute_tool_schema_sha256(
-                    name=remote_name,
-                    description=raw_desc,
-                    input_schema=raw_schema,
-                )
-                if policy.schema_sha256 is not None and actual_sha != policy.schema_sha256:
-                    managed.rejected_tools[remote_name] = (
-                        f"schema_sha256_mismatch(got={actual_sha[:12]})"
+                try:
+                    actual_sha = compute_tool_schema_sha256(
+                        name=remote_name,
+                        description=raw_desc,
+                        input_schema=raw_schema,
                     )
+                except MCPValidationError as exc:
+                    _reject(remote_name, f"invalid_schema:{exc}")
+                    continue
+                if policy.schema_sha256 is not None and actual_sha != policy.schema_sha256:
+                    _reject(remote_name, f"schema_sha256_mismatch(got={actual_sha[:12]})")
                     continue
 
                 try:
                     clean_schema = sanitize_tool_schema(raw_schema)
                 except MCPValidationError as exc:
-                    managed.rejected_tools[remote_name] = f"invalid_schema:{exc}"
+                    _reject(remote_name, f"invalid_schema:{exc}")
                     continue
 
                 desc_source = (
@@ -278,7 +350,9 @@ class MCPBridgeManager:
                     allowed_zones=frozenset(policy.allowed_zones),
                     produces_taint=policy.produces_taint,
                     taint_source_type="mcp_output",
-                    timeout_s=eff_timeout,
+                    # Keep outer Gate timeout above inner MCPToolAdapter timeout so
+                    # notifications/cancelled is sent before outer cancellation fires.
+                    timeout_s=eff_timeout + _OUTER_GATE_TIMEOUT_HEADROOM_S,
                     max_output_bytes=policy.max_output_bytes,
                     max_calls_per_run=policy.max_calls_per_run,
                 )

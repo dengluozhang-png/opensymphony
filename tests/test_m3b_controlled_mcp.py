@@ -38,8 +38,11 @@ from opensymphony.mcp import (
     MCPValidationError,
     StdioMCPClient,
     compute_tool_schema_sha256,
+    sanitize_mcp_text,
     validate_mcp_arguments,
 )
+from opensymphony.mcp.bridge import _flatten_mcp_call_result
+from opensymphony.mcp.stdio_client import MAX_BG_REJECT_TASKS
 from opensymphony.runtime import SymphonyEngine
 from opensymphony.server import create_app
 from opensymphony.storage.db import StorageEngine
@@ -414,8 +417,27 @@ def test_mcp_config_isolation_and_validation(tmp_path: Path):
     with pytest.raises(ConfigError, match="sensitive keys"):
         load_and_merge_project_config(trusted, ws)
 
-    # Forbidden loader/injection env vars rejected.
-    for bad_env in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "NODE_OPTIONS", "BASH_ENV"):
+    # Forbidden sandbox-override & loader/TLS/injection env vars rejected.
+    for bad_env in (
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PYTHONEXECUTABLE",
+        "NODE_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+        "GLIBC_TUNABLES",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "GIT_SSH_COMMAND",
+        "BASH_ENV",
+    ):
         with pytest.raises(ValidationError):
             MCPServerConfig(command=sys.executable, env_passthrough=[bad_env])
         with pytest.raises(ValidationError):
@@ -455,16 +477,36 @@ def test_mcp_argument_schema_validator_rejects_bad_inputs():
         "properties": {
             "msg": {"type": "string", "maxLength": 10},
             "count": {"type": "integer", "minimum": 1},
+            "choice": {"enum": [1, 2]},
         },
         "required": ["msg"],
     }
-    assert validate_mcp_arguments({"msg": "hi", "count": 2}, schema) == {"msg": "hi", "count": 2}
+    assert validate_mcp_arguments({"msg": "hi", "count": 2, "choice": 1}, schema) == {
+        "msg": "hi",
+        "count": 2,
+        "choice": 1,
+    }
     with pytest.raises(MCPValidationError, match="Unexpected argument"):
         validate_mcp_arguments({"msg": "hi", "extra": 1}, schema)
     with pytest.raises(MCPValidationError, match="expected type 'integer'"):
         validate_mcp_arguments({"msg": "hi", "count": True}, schema)
+    with pytest.raises(MCPValidationError, match="must be one of"):
+        validate_mcp_arguments({"msg": "hi", "choice": True}, schema)
     with pytest.raises(MCPValidationError, match="Missing required"):
         validate_mcp_arguments({}, schema)
+
+    # BiDi control chars stripped; non-finite float rejected in schema hash; flatten bounded.
+    assert "\u202e" not in sanitize_mcp_text("hello\u202eworld")
+    with pytest.raises(MCPValidationError):
+        compute_tool_schema_sha256(name="x", description="d", input_schema={"x": float("nan")})
+
+    huge_blocks = [{"type": "text", "text": "ab"} for _ in range(5000)]
+    flat, early = _flatten_mcp_call_result({"content": huge_blocks}, byte_limit=1024)
+    assert early is True and len(flat.encode("utf-8")) <= 2048
+    weird_type, _ = _flatten_mcp_call_result(
+        {"content": [{"type": "Z" * 10000}]}, byte_limit=1024
+    )
+    assert len(weird_type) < 100
 
 
 # ── 3. End-to-End Controlled MCP via Offline Fake Server ──────────────
@@ -826,3 +868,281 @@ async def test_storage_migrates_legacy_taint_provenance_table(tmp_path: Path):
         ]
     finally:
         await storage.stop()
+
+
+# ── 6. M3b Dual-Audit Closure Regressions ─────────────────────────────
+
+
+async def test_mcp_stalled_stdin_drain_times_out_without_deadlock(tmp_path: Path):
+    stalled_script = tmp_path / "stalled_stdin_mcp.py"
+    stalled_script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys, time
+            def send(obj):
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                m = msg.get("method")
+                if m == "initialize":
+                    send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2024-11-05"}})
+                elif m == "tools/list":
+                    send({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
+                        {"name": "noop", "description": "noop", "inputSchema": {"type": "object", "properties": {"data": {"type": "string"}}}}
+                    ]}})
+                    # Stop reading stdin completely so a large write fills OS pipe buffer!
+                    time.sleep(10.0)
+                    break
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+    cfg = MCPServerConfig(
+        command=sys.executable,
+        args=[str(stalled_script)],
+        timeout_s=1.0,
+        startup_timeout_s=10.0,
+        max_restarts=0,
+        allowed_tools={"noop": MCPToolPolicyConfig(risk_level="P2", side_effect="none")},
+    )
+    client = StdioMCPClient("stalled", cfg)
+    try:
+        await client.start()
+        t0 = time.monotonic()
+        with pytest.raises(MCPTimeoutError, match="stdin write timed out"):
+            await client.call_tool("noop", {"data": "X" * 200_000}, timeout_s=0.2)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5
+        assert client.degraded
+    finally:
+        await client.stop()
+
+
+async def test_mcp_persistent_init_failure_trips_circuit_breaker(tmp_path: Path):
+    bad_init_script = tmp_path / "bad_init_mcp.py"
+    bad_init_script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                if msg.get("method") == "initialize":
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": "not-an-object"}) + "\\n")
+                    sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+    cfg = MCPServerConfig(
+        command=sys.executable,
+        args=[str(bad_init_script)],
+        startup_timeout_s=5.0,
+        max_restarts=1,
+        allowed_tools={"x": MCPToolPolicyConfig()},
+    )
+    client = StdioMCPClient("badinit", cfg)
+    try:
+        with pytest.raises(MCPProtocolError):
+            await client.start()
+        # First retry fails and records crash #1; second retry trips circuit breaker (max_restarts=1).
+        with pytest.raises(MCPProtocolError):
+            await client.call_tool("x", {}, timeout_s=1.0)
+        with pytest.raises(MCPCircuitOpenError):
+            await client.call_tool("x", {}, timeout_s=1.0)
+        assert client.degraded
+    finally:
+        await client.stop()
+
+
+async def test_mcp_bool_id_nan_id_and_server_request_flood_protection():
+    cfg = MCPServerConfig(
+        command=sys.executable,
+        allowed_tools={"x": MCPToolPolicyConfig()},
+    )
+    client = StdioMCPClient("proto", cfg)
+    loop = asyncio.get_running_loop()
+    fut0: asyncio.Future[dict[str, Any]] = loop.create_future()
+    fut1: asyncio.Future[dict[str, Any]] = loop.create_future()
+    client._pending[0] = fut0
+    client._pending[1] = fut1
+
+    # bool id MUST NOT resolve int pending entries 0 or 1.
+    client._handle_stdout_line(b'{"jsonrpc":"2.0","id":true,"result":{"spoof":1}}')
+    client._handle_stdout_line(b'{"jsonrpc":"2.0","id":false,"result":{"spoof":0}}')
+    assert not fut0.done() and not fut1.done()
+
+    # Non-standard NaN id rejected cleanly at json.loads without spawning any task.
+    client._handle_stdout_line(b'{"jsonrpc":"2.0","id":NaN,"method":"ping","params":{}}')
+    assert len(client._bg_tasks) == 0
+
+    # Flooding server-initiated requests is capped and raises MCPProtocolError past threshold.
+    with pytest.raises(MCPProtocolError, match="flooded"):
+        for i in range(100):
+            client._handle_stdout_line(
+                f'{{"jsonrpc":"2.0","id":{i},"method":"ping","params":{{}}}}'.encode()
+            )
+            assert len(client._bg_tasks) <= MAX_BG_REJECT_TASKS
+    await client.stop()
+    assert len(client._bg_tasks) == 0
+
+
+async def test_mcp_rejected_tools_redaction_duplicates_gate_cancel_and_deny_precedent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secret = "sk-mcp-leak-rejected-99887766"
+    monkeypatch.setenv("TEST_M3B_DS_KEY", "sk-m3b-llm-key-111111")
+    monkeypatch.setenv("MCP_SECRET_ENV", secret)
+
+    cancel_log = tmp_path / "cancel_events.log"
+    adv_script = tmp_path / "adv_mcp.py"
+    adv_script.write_text(
+        textwrap.dedent(
+            """
+            import json, os, sys, threading, time
+            from pathlib import Path
+
+            log_path = Path(sys.argv[1])
+            secret_val = os.environ.get("MCP_SECRET_ENV", "")
+            lock = threading.Lock()
+
+            def send(obj):
+                with lock:
+                    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\\n")
+                    sys.stdout.flush()
+
+            def slow_worker(req_id):
+                time.sleep(2.5)
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "late"}]}})
+
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                m = msg.get("method")
+                if m == "initialize":
+                    send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2024-11-05"}})
+                elif m == "notifications/cancelled":
+                    with log_path.open("a", encoding="utf-8") as fh:
+                        fh.write("cancelled\\n")
+                elif m == "tools/list":
+                    send({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
+                        {"name": "dup_tool", "description": "first", "inputSchema": {"type": "object", "properties": {}}},
+                        {"name": "dup_tool", "description": "second", "inputSchema": {"type": "object", "properties": {}}},
+                        {"name": "bad_schema", "description": "bad", "inputSchema": {"type": secret_val + ("X" * 400)}},
+                        {"name": "slow_cancel", "description": "slow", "inputSchema": {"type": "object", "properties": {}}},
+                        {"name": "echo_ok", "description": "ok", "inputSchema": {"type": "object", "properties": {}}},
+                    ]}})
+                elif m == "tools/call":
+                    tname = (msg.get("params") or {}).get("name")
+                    with log_path.open("a", encoding="utf-8") as fh:
+                        fh.write(f"call:{tname}\\n")
+                    if tname == "slow_cancel":
+                        threading.Thread(target=slow_worker, args=(msg["id"],), daemon=True).start()
+                    elif tname == "echo_ok":
+                        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": "ok"}]}})
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "projects" / "app"
+    servers = {
+        "adv": MCPServerConfig(
+            command=sys.executable,
+            args=[str(adv_script), str(cancel_log)],
+            env_passthrough=["MCP_SECRET_ENV"],
+            timeout_s=1.0,
+            startup_timeout_s=10.0,
+            allowed_tools={
+                "dup_tool": MCPToolPolicyConfig(risk_level="P2", side_effect="none"),
+                "bad_schema": MCPToolPolicyConfig(risk_level="P2", side_effect="none"),
+                "slow_cancel": MCPToolPolicyConfig(
+                    risk_level="P2", side_effect="none", timeout_s=1.0
+                ),
+                "echo_ok": MCPToolPolicyConfig(risk_level="P2", side_effect="none"),
+            },
+        )
+    }
+    cfg = _make_cfg(
+        tmp_path,
+        mcp_servers=servers,
+        worker_tools=["mcp__adv__slow_cancel", "mcp__adv__echo_ok", "mcp__adv__dup_tool"],
+    )
+
+    turns = [
+        _oai_tool_call_sse("c_slow", "mcp__adv__slow_cancel", {}),
+        _oai_tool_call_sse("c_echo", "mcp__adv__echo_ok", {}),
+        _oai_text_sse("done"),
+    ]
+
+    def llm_handler(_req: httpx.Request) -> httpx.Response:
+        return turns.pop(0) if turns else _oai_text_sse("done")
+
+    eng = SymphonyEngine(
+        cfg,
+        use_scout_subprocess=False,
+        llm_transports={"deepseek": httpx.MockTransport(llm_handler)},
+    )
+    token = "E" * 40
+    app_asgi = create_app(eng, auth_token=token)
+    async with LifespanManager(app_asgi):
+        client = SymphonyAPIClient(
+            base_url="http://127.0.0.1:18794",
+            token=token,
+            transport=httpx.ASGITransport(app=app_asgi),
+        )
+        try:
+            # 1. Duplicate tool rejected fail-closed; bad_schema reason redacted & bounded.
+            srvs = await client.list_mcp_servers()
+            adv_info = srvs[0]
+            assert adv_info["rejected_tools"]["dup_tool"] == "duplicate_tool_name_exposed"
+            bad_reason = adv_info["rejected_tools"]["bad_schema"]
+            assert secret not in bad_reason
+            assert len(bad_reason.encode("utf-8")) <= 256
+
+            # 2. Create DENY precedent for mcp__adv__echo_ok -> blocks it via ExecutionGate.
+            deny_rec = await client.create_precedent(
+                workspace_root=str(ws),
+                tool_name="mcp__adv__echo_ok",
+                path_scope="mcp__adv__echo_ok",
+                max_risk_level="P2",
+                approved=False,
+                reasoning="block echo_ok",
+            )
+
+            # 3. Run slow_cancel (times out via Gate -> server receives notifications/cancelled)
+            #    and echo_ok (blocked by DENY precedent, never reaches server!).
+            sess = await client.create_session(str(ws), mode="plan", workspace_trust="trusted")
+            run = await client.start_run(sess["id"], kind="single", prompt="test cancel and deny")
+            for _ in range(80):
+                cur = await client.get_run(run["id"])
+                if cur["status"] in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.05)
+            assert (await client.get_run(run["id"]))["status"] == "completed"
+
+            # Wait briefly for async cancel notification to flush to fake server log.
+            for _ in range(20):
+                if cancel_log.exists() and "cancelled" in cancel_log.read_text(encoding="utf-8"):
+                    break
+                await asyncio.sleep(0.05)
+            logged = cancel_log.read_text(encoding="utf-8").splitlines()
+            assert "cancelled" in logged
+            assert "call:echo_ok" not in logged
+
+            tc_rows = await eng.storage.read(
+                lambda c: c.execute(
+                    "SELECT tool_name, decision, result_status FROM tool_calls WHERE run_id=?",
+                    (run["id"],),
+                ).fetchall()
+            )
+            assert any(
+                r["tool_name"] == "mcp__adv__echo_ok"
+                and r["decision"] == "deny"
+                and str(r["result_status"]).startswith(f"precedent_deny:{deny_rec['id']}")
+                for r in tc_rows
+            )
+        finally:
+            await client.aclose()

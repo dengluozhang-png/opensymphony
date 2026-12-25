@@ -34,16 +34,24 @@ _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _FORBIDDEN_MCP_ENV_KEYS = frozenset(
     {
+        # Sandbox isolation keys that user config must never override.
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "PATH",
+        "SYSTEMROOT",
+        "COMSPEC",
+        # Dynamic loader, runtime hook, shell startup, and TLS trust overrides.
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "LD_AUDIT",
         "LD_DYNAMIC_WEAK",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONHOME",
-        "PYTHONINSPECT",
+        "GLIBC_TUNABLES",
         "NODE_OPTIONS",
         "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
         "RUBYOPT",
         "PERL5OPT",
         "PERL5LIB",
@@ -53,11 +61,21 @@ _FORBIDDEN_MCP_ENV_KEYS = frozenset(
         "GCONV_PATH",
         "IFS",
         "PROMPT_COMMAND",
+        "SHELL",
+        "ZDOTDIR",
         "JAVA_TOOL_OPTIONS",
         "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
     }
 )
-_FORBIDDEN_MCP_ENV_PREFIXES = ("DYLD_", "LD_", "BASH_FUNC_")
+_FORBIDDEN_MCP_ENV_PREFIXES = ("DYLD_", "LD_", "BASH_FUNC_", "PYTHON")
 _ALT_IP_HOST_RE = re.compile(
     r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$",
     re.IGNORECASE,
