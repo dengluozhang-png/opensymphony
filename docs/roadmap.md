@@ -21,8 +21,8 @@
 
 - [x] Rewrite `README.md` to match v0.4 architecture, CLI, `/v1` API, and honest security boundaries (with `examples/legacy_v02/` pointer).
 - [x] Clear M3a/M3b dual-audit non-blocking polish items (`cli.py` fail-closed `localhost` check, `_normalize_ws_root` consistency, `soft_lint` `rule_id` redaction, DAG `method_cards` & `build` P0/`SHIELD_THEN_ASK` E2E tests).
-- [ ] Push `m3-ecosystem` and verify 5/5 GitHub Actions matrix (Linux/Windows + wheel smoke test).
-- [ ] Land upstream PR #10 (`v0.4-next` → `main`), followed by M3 PR, and tag `v0.4.0`.
+- [x] Push `m3-ecosystem` and verify 5/5 GitHub Actions matrix (Linux/Windows + wheel smoke test, run `51832713088`).
+- [ ] Land upstream PR #10 onto `v0.4-next` incubation branch (per maintainer feedback), update PR #10 docs/audit summary, followed by M3 PR when ready.
 
 **Exit Gate**: 5/5 cross-platform CI green; clean quickstart from `README.md` in <5 minutes; zero doc/code drift.
 

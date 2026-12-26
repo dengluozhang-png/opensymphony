@@ -149,6 +149,8 @@ examples/legacy_v02/     # Archived v0.2 reference code & tests
 
 - **Technical Specification**: [docs/m1-spec.md](docs/m1-spec.md)
 - **Roadmap (v0.4 → v1.0)**: [docs/roadmap.md](docs/roadmap.md)
+- **Dual-Audit Summary & v0.2 Regression Handoff**: [docs/audit-summary.md](docs/audit-summary.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 - **Legacy v0.2**: Previous `SymphonyKernel` / `opensymphony.gateway` code is archived under `examples/legacy_v02/` (and preserved on `main` prior to v0.4).
 
 ## License
