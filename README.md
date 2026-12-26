@@ -95,18 +95,18 @@ All `/v1/*` endpoints (except `/v1/health`) require `Authorization: Bearer <toke
 | `GET` | `/v1/status` | Version, provider readiness, roles, extensions, MCP summary, honest boundaries |
 | `POST` | `/v1/sessions` | Create a workspace-scoped session (`plan` / `build`, `trusted` / `untrusted`) |
 | `GET` | `/v1/sessions/{id}/messages` | Paginated persistent session conversation history |
-| `POST` | `/v1/sessions/{id}/handoff-clean` | Create a clean, audited handoff session |
+| `POST` | `/v1/sessions/{id}/handoff_clean` | Create a clean, audited handoff session |
 | `POST` | `/v1/sessions/{id}/runs` | Start a `single` or `dag` run (supports allowlisted `method_cards`) |
 | `GET` | `/v1/runs/{id}/events` | Lossless SSE event stream (`Last-Event-ID` replay) |
 | `GET` | `/v1/runs/{id}/telemetry` | Per-role/model token, cost, `prefix_hash`, tool & taint telemetry |
 | `GET` | `/v1/approvals/pending` | List pending HITL / `SHIELD_THEN_ASK` approvals |
 | `POST` | `/v1/approvals/{id}/decide` | Atomic approval decision (`allow_once`, `allow_for_run_scope`, `deny`, `escalate_to_shield`) |
-| `GET/POST/DELETE` | `/v1/precedents` | List, create (`human_approved`), and revoke scoped precedents |
+| `GET/POST/DELETE` | `/v1/precedents` (`DELETE /v1/precedents/{id}`) | List, create (`human_approved`), and revoke scoped precedents |
 | `GET` | `/v1/mcp/servers` | Read-only status & frozen `schema_sha256` inventory of configured MCP servers |
 
 ### Trusted Configuration (`~/.config/opensymphony/symphony.yaml`)
 
-Security-sensitive settings (`providers`, `roles`, `governance`, `workspace.allowed_roots`, `mcp_servers`) are loaded **exclusively** from the host's trusted config file (checked for regular file, owner, and non-group/world-writable permissions on POSIX). Untrusted repository `symphony.yaml` files may only customize non-sensitive overrides (`default_role_models` for non-judge roles, `method_cards`, `extra_deny_globs`) and are rejected if they attempt to define `mcp_servers` or security keys.
+Security-sensitive settings (`providers`, `roles`, `governance`, `workspace.allowed_roots`, `mcp_servers`) are loaded **exclusively** from the host's trusted config file (`$XDG_CONFIG_HOME/opensymphony/symphony.yaml`, defaulting to `~/.config/opensymphony/symphony.yaml` on POSIX or `%APPDATA%\opensymphony\symphony.yaml` on Windows; checked for regular file, owner, and non-group/world-writable permissions on POSIX). Untrusted repository `symphony.yaml` files may only customize non-sensitive overrides (`default_role_models` for non-judge roles, `method_cards`, `search_ignore_globs`, `extra_deny_globs`) and are rejected if they attempt to define `mcp_servers` or security keys.
 
 ---
 
@@ -141,7 +141,8 @@ opensymphony/
 └── utils/               # Cross-platform path safety helpers
 docs/
 ├── m1-spec.md           # M1/v0.4 technical specification
-└── roadmap.md           # v0.4 -> v1.0 governance kernel roadmap
+├── roadmap.md           # v0.4 -> v1.0 governance kernel roadmap
+└── audit-summary.md     # Shield + Crit dual-audit summary & v0.2 regression handoff
 examples/legacy_v02/     # Archived v0.2 reference code & tests
 ```
 

@@ -9,7 +9,7 @@
 ## Completed Baseline (v0.4.0a1 · `m3-ecosystem`)
 
 - **M1 — Headless Governed Engine**: Async `SymphonyEngine`, `ExecutionGate`, `TaintEngine` + file taint ledger, `ApprovalManager` (`SHIELD_THEN_ASK`), `BudgetTracker`, KV-cache stable `PrefixBuilder`, env-scrubbed `ScoutSubprocessRunner`, `/v1` REST + lossless SSE, `symphony serve` / `symphony run`.
-- **M2 — Multi-Track Textual TUI**: Optional lazy `[tui]` extra (`symphony tui`) consuming `/v1` + SSE with live approval modals and `handoff-clean`.
+- **M2 — Multi-Track Textual TUI**: Optional lazy `[tui]` extra (`symphony tui`) consuming `/v1` + SSE with live approval modals and `handoff_clean`.
 - **M3a — Online Precedents & CardForge Hooks**: `human_approved` precedents CRUD + append-only `precedent_audit_log`, cross-principal 409 conflict protection, `method_cards` injection (prefix-hash stable), and concurrent non-blocking `soft_lint` hooks.
 - **M3b-1 — Controlled `stdio` MCP Bridge**: Zero-dependency JSON-RPC 2.0 `stdio` client with scrubbed env, forbidden loader/TLS env blocklist, isolated temp `cwd`, 256 KiB line cap, anti-sampling, anti-Tool-Poisoning, anti-Rug-Pull (`schema_sha256` pinning + restart drift detection), `mcp_output` taint (including `isError=true`), circuit breaker, and `GET /v1/mcp/servers`.
 
@@ -54,7 +54,7 @@
    - Distinct principal roles: `viewer` (read-only status/telemetry/events), `operator` (sessions, runs, approvals), and `admin` (precedent creation/revocation, MCP/config governance).
    - Per-key scopes, expiry/rotation support, and immutable principal attribution across `approvals`, `tool_calls`, and `precedent_audit_log`.
 2. **M3b-2 — Controlled Remote MCP (Streamable HTTP / SSE)**:
-   - Built on [`AsyncNetGuard`](file:///home/antigravity/opensymphony/opensymphony/tools/net_guard.py) with SSRF IP pinning, explicit origin/host allowlists, TLS enforcement, and per-server isolated bearer/OAuth credentials registered in `SecretRegistry`.
+   - Built on [`AsyncNetGuard`](../opensymphony/tools/net_guard.py) with SSRF IP pinning, explicit origin/host allowlists, TLS enforcement, and per-server isolated bearer/OAuth credentials registered in `SecretRegistry`.
    - Same anti-Tool-Poisoning, anti-Rug-Pull (`schema_sha256`), `mcp_output` taint, circuit breaker, and no-auto-retry guarantees as `stdio`.
 3. **Live Reauthorization & Multi-Worker Concurrency Hardening**:
    - Enforce `ALLOW → ASK` downgrade detection in `ExecutionGate._check_live_reauthorization` for future shared-state concurrent workers.
@@ -68,7 +68,7 @@
 **Goal**: Re-unify v0.2's "Soul + Memory" vision safely on top of the v0.4 governance kernel, and offer optional kernel-level isolation.
 
 1. **Clean-Only Cross-Session Memory**:
-   - Long-term memory writes allowed **exclusively** through audited, taint-free summaries (`handoff-clean`), preventing persistent cross-session prompt injection.
+   - Long-term memory writes allowed **exclusively** through audited, taint-free summaries (`handoff_clean`), preventing persistent cross-session prompt injection.
 2. **Declarative Soul / Role Packs**:
    - Versioned YAML role/behavior packs unified with CardForge `method_cards` — rich persona & reasoning frameworks that can never weaken `ExecutionGate`, `trust_zone`, or `HONEST_SECURITY_BOUNDARIES`.
 3. **Optional `SandboxBackend` (OS / Container Isolation)**:

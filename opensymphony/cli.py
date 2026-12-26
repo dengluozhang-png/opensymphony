@@ -57,18 +57,21 @@ def _is_url_loopback(url: str) -> bool:
         except ValueError:
             return False
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
     except ValueError:
         pass
     try:
         infos = socket.getaddrinfo(host, parsed.port or None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
+    except OSError:
         return False
     if not infos:
         return False
-    return all(
-        ipaddress.ip_address(info[4][0].split("%", 1)[0]).is_loopback for info in infos
-    )
+    try:
+        return all(
+            ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]).is_loopback for info in infos
+        )
+    except ValueError:
+        return False
 
 
 def _read_token_file_safe(token_path: Path) -> str | None:
