@@ -1198,7 +1198,7 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
     ws, storage, gate, _ap, _t, _b, _p, run_state, sid, rid, wid = await _make_env(tmp_path)
     target = ws / "app.py"
     original = "def a():\n    return 1\ndef b():\n    return 1\n"
-    target.write_text(original, encoding="utf-8")
+    target.write_bytes(original.encode("utf-8"))
 
     try:
         # 1. FileEditTool MUST refuse multi-match edits and leave the file byte-for-byte unchanged.
@@ -1220,7 +1220,7 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
         assert "2 locations" in amb_res.error
         assert amb_res.metadata["match_count"] == 2
         assert amb_res.metadata["match_lines"] == [2, 4]
-        assert target.read_text(encoding="utf-8") == original
+        assert target.read_bytes() == original.encode("utf-8")
 
         # Unique edit with more context succeeds.
         ok_edit = await gate.execute(
@@ -1243,7 +1243,7 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
         )
         assert ok_edit.ok
         new_sha = ok_edit.metadata["sha256"]
-        assert "def a():\n    return 1\ndef b():\n    return 2\n" == target.read_text(encoding="utf-8")
+        assert target.read_bytes() == b"def a():\n    return 1\ndef b():\n    return 2\n"
 
         # 2. FileWriteTool overwrite=False refuses overwriting existing file.
         refuse_ow = await gate.execute(
@@ -1262,7 +1262,7 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
         )
         assert refuse_ow.status == "error"
         assert refuse_ow.metadata["existing_sha256"] == new_sha
-        assert "clobber" not in target.read_text(encoding="utf-8")
+        assert b"clobber" not in target.read_bytes()
 
         # 3. FileWriteTool expected_sha256 mismatch triggers guard; matching digest succeeds.
         bad_sha = await gate.execute(
@@ -1302,7 +1302,7 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
             run_state,
         )
         assert ok_sha.ok
-        assert target.read_text(encoding="utf-8") == "updated\n"
+        assert target.read_bytes() == b"updated\n"
 
         # 4. overwrite=False MUST succeed when creating a brand new file, then refuse second write.
         create_new = await gate.execute(
@@ -1320,7 +1320,7 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
             run_state,
         )
         assert create_new.ok
-        assert (ws / "brand_new.txt").read_text(encoding="utf-8") == "first\n"
+        assert (ws / "brand_new.txt").read_bytes() == b"first\n"
 
         refuse_second = await gate.execute(
             ToolInvocation(
