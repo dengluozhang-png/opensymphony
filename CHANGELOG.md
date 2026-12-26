@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0a1] - Unreleased (incubation line on `v0.4-next` / `m3-ecosystem`)
+
+> **Breaking architectural transition**: v0.4 introduces a headless, versioned `/v1` HTTP + SSE governed multi-role runtime (`cli`, `config`, `extensions`, `governance`, `llm`, `mcp`, `models`, `roles`, `runtime`, `server`, `storage`, `tools`, `tui`, `utils`). The previous v0.2.x `SymphonyKernel` / `agents` / `gateway` / `apps` code and tests are preserved under `examples/legacy_v02/` (and remain untouched on `main` until an explicit cutover review).
+
+### Added
+- **M1 — Headless Governed Engine** (`bdce750`, `b1dabc1`):
+  - Two-tier trusted/project YAML config (`config.py`) with POSIX owner/permission checks and sensitive-key locks.
+  - SQLite WAL storage (`storage/db.py`, `schema.sql`), append-only events, startup crash reconciliation, and linear-time `SecretRegistry` + `StreamingRedactor`.
+  - Mandatory `ExecutionGate` with unforgeable `_GateCapabilityToken`, `WorkspacePathGuard` (traversal, symlink, Windows reserved device names, ADS, casefold/NFC keys, P0 config-file escalation), `AsyncNetGuard` (SSRF IP pinning, deflate/gzip bomb cap), `BudgetTracker`, and atomic `ApprovalManager` (`SHIELD_THEN_ASK`).
+  - Heterogeneous `ModelRouter` (OpenAI-compat, Anthropic, local), KV-cache-stable `PrefixBuilder`, isolated `crit`/`shield` judge runner, layered DAG executor, and env-scrubbed `ScoutSubprocessRunner`.
+  - FastAPI `/v1` REST + lossless SSE (`Last-Event-ID` replay), loopback ephemeral `0600` Bearer token + `Host`/`Origin` DNS-rebinding guards, and `symphony serve` / `symphony run` CLI.
+- **M2 — Multi-Track Textual TUI** (`0d94c46`):
+  - Optional lazy `[tui]` extra (`symphony tui`) consuming `/v1` + SSE with live worker tracks, approval modals, `handoff_clean`, ANSI/Rich markup sanitization, and fail-closed loopback validation.
+- **M3a — Online Precedents & CardForge Hooks** (`d803587`, *on `m3-ecosystem`*):
+  - `human_approved` online precedents (`GET/POST/DELETE /v1/precedents`) with append-only `precedent_audit_log`, cross-principal `409` conflict protection, and fail-closed `tool_side_effect` checks (`P0`, `TAINTED`, and `external_net` remain unwaivable).
+  - Allowlisted CardForge `method_cards` injection (outside immutable system prefix, opening/closing delimiter tag escaping, timeouts & `502`/`504` sanitization) and concurrent non-blocking `soft_lint` hooks with redaction.
+- **M3b-1 — Controlled `stdio` MCP Bridge** (`3f1f7b5`, *on `m3-ecosystem`*):
+  - Zero-dependency JSON-RPC 2.0 `stdio` client (`opensymphony/mcp/`) with scrubbed env, forbidden sandbox/loader/TLS env blocklist, isolated temp `cwd`, 256 KiB message cap, bounded stdin `drain()` timeout, server-initiated request blocking (anti-sampling + flood cap), `bool`/`NaN` JSON-RPC `id` hardening, anti-Tool-Poisoning, anti-Rug-Pull (`schema_sha256` pinning + restart drift detection), `mcp_output` taint (including `isError=true`), circuit breaker, and lossless `taint_provenance` DB migration.
+  - Read-only `GET /v1/mcp/servers` and `/v1/status` MCP summary.
+- **Docs & Roadmap** (`d2e3921`, `235b839`, *on `m3-ecosystem`*):
+  - Rewrote `README.md` for v0.4 (`symphony serve/run/tui`, `/v1` API, honest security boundaries), added `docs/roadmap.md` (`d2e3921`), and added `docs/audit-summary.md` (`235b839`).
+
+### Security & Fixed
+- Dual-audit remediations across M1 (`536733d`, `39a021c`, `62d8ad8`), M2 (`7f308df`, `e0c5490`), M3a (`064770e`), and M3b-1 (`b3167d4`). See `docs/audit-summary.md`.
+- Windows CI fixes (`0613e76`, `683b8ea`): non-POSIX parent check in `file_sha256`, platform test guards, and normalized POSIX precedent keys.
+- `decide_policy()` strictness composition (`DENY > SHIELD_THEN_ASK > ASK > ALLOW`) so `external_net` `P0`/`P1` tools cannot downgrade `DENY` or `SHIELD_THEN_ASK` to `ASK`.
+- Ported core v0.2 regression assertions (`tests/test_v02_regression_handoff.py`): default-on TLS verification (`_resolve_tls_verify`) and safe structured tool-call JSON argument parsing without silent path corruption.
+
+---
+
 ## [0.2.2] - Unreleased
 
 ### Fixed

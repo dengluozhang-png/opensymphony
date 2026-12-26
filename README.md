@@ -1,249 +1,150 @@
 # OpenSymphony
 
-> Let your agents have character, follow rules, and grow.
+> Governed, high-concurrency, heterogeneous multi-role AI agent kernel.
 
-An open-source AI agent framework with **soul**, **governance**, and **self-evolution**. Designed to run on consumer hardware.
+An open-source **backend governance kernel** for multi-agent workflows — combining mandatory `ExecutionGate` enforcement, taint tracking, human-in-the-loop approvals, KV-cache-stable orchestration, and a multi-track Textual TUI.
 
-[![PyPI](https://img.shields.io/pypi/v/opensymphony)](https://pypi.org/project/opensymphony/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-463%20passing-green)](tests/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+
+---
 
 ## Why OpenSymphony?
 
-Most agent frameworks focus on **orchestration** — chaining API calls. OpenSymphony focuses on **who your agents are** and **how they behave**:
+Most agent frameworks focus on chaining prompts and tool calls. OpenSymphony focuses on **verifiable runtime governance** when multiple heterogeneous roles (planner, worker, untrusted scout, isolated crit/shield judges) act over real workspaces and external tools:
 
-- 🎭 **Soul** — Define agent personalities as YAML. Not prompts — persistent behavioral frameworks.
-- ⚖️ **Governance** — Voting, precedent, defense. Agents make collective decisions, not chaos.
-- 🔧 **Self-evolution** — Agents build their own tools at runtime.
+- **Mandatory `ExecutionGate`** — Every tool invocation requires an unforgeable runtime capability token and passes path/symlink guards, SSRF IP-pinned network guards, budgets, precedents, and risk-tiered approvals (`P2` / `P1` / `P0`).
+- **Taint Isolation & Lethal Trifecta Defense** — Untrusted web fetches and untrusted workspaces are wrapped in randomized nonce tags and tracked in SQLite (`taint_provenance` + session-independent `tainted_artifacts`). Tainted `P0` actions require isolated `Shield` review before human approval (`SHIELD_THEN_ASK`).
+- **Heterogeneous Multi-Role Runtime** — Single-worker loops and layered DAG execution with KV-cache-stable `PrefixBuilder`, isolated judge zones (`crit` / `shield`), and lossless `/v1` HTTP + SSE event streaming.
+- **Policy Precedents** — Config-seeded read-only `policy` precedents (`DENY` overrides `ALLOW`; `P0`, `TAINTED`, and `external_net` are never waived).
+- *Follow-up branch (`m3-ecosystem`)* — Online `human_approved` precedents (`/v1/precedents` + `precedent_audit_log`), CardForge `method_cards`/`soft_lint` hooks (`extensions.py`), and the controlled `stdio` MCP bridge (`opensymphony/mcp/`, `/v1/mcp/servers`) live on the separate follow-up branch `m3-ecosystem` to keep this PR scoped to M1 + M2.
+
+---
 
 ## Architecture
 
 ```
-Request → Gateway → [Intent Bridge] → [Governance] → Runtime → Kernel → Response
-                                              ↑
-                                    Voting / Precedent / Defense
+CLI / TUI / API Clients (Bearer Token + Host/Origin Guards)
+        │  /v1 REST + Lossless SSE (Last-Event-ID)
+        ▼
+┌───────────────────────────────────────────────────────────┐
+│  FastAPI Server & EventBroker (opensymphony/server/)      │
+├───────────────────────────────────────────────────────────┤
+│  SymphonyEngine & Runtime (opensymphony/runtime/)         │
+│   ├─ PrefixBuilder (immutable system prefix / cache hash) │
+│   ├─ Worker ReAct Loop & Layered DAG Executor             │
+│   ├─ Isolated Judge Runner (crit / shield)                │
+│   └─ ScoutSubprocessRunner (env-scrubbed web_fetch)       │
+├───────────────────────────────────────────────────────────┤
+│  Mandatory ExecutionGate (opensymphony/governance/)       │
+│   ├─ ToolRegistry + _GateCapabilityToken                  │
+│   ├─ TaintEngine & decide_policy (Lethal Trifecta guard)  │
+│   ├─ ApprovalManager (atomic FSM + SHIELD_THEN_ASK)       │
+│   ├─ PrecedentStore (config-seeded policy precedents)     │
+│   └─ BudgetTracker (per-run / per-session caps)           │
+├───────────────────────────────────────────────────────────┤
+│  Tools & Guards (opensymphony/tools/)                     │
+│   └─ PathGuard / AsyncNetGuard (FS & SSRF IP-pinned web)  │
+├───────────────────────────────────────────────────────────┤
+│  SQLite WAL Storage & SecretRegistry Redactor             │
+└───────────────────────────────────────────────────────────┘
 ```
 
-**Onion model**: every request passes through governance layers before execution.
-
-```
-┌─────────────────────────────────────────────────┐
-│  Gateway (HTTP / WebSocket / CLI)                │
-│    └─ HumanAdapter — Intent Bridge (NL→struct)   │
-├─────────────────────────────────────────────────┤
-│  Governance                                      │
-│    ├─ VotingMechanism — multi-agent decisions     │
-│    ├─ PrecedentStore — reusable past decisions    │
-│    ├─ DefenseLayer — risk assessment              │
-│    └─ HITLManager — human-in-the-loop             │
-├─────────────────────────────────────────────────┤
-│  Runtime                                         │
-│    ├─ AgentPool — concurrent agent management     │
-│    ├─ TaskScheduler — priority queue              │
-│    └─ AgentSandbox — resource limits              │
-├─────────────────────────────────────────────────┤
-│  Kernel                                          │
-│    ├─ Soul Compiler — YAML → behavioral rules     │
-│    ├─ LLM Router — cloud + local providers        │
-│    ├─ Memory (L1/L2/L3) — three-tier storage      │
-│    └─ Tool Workshop — agents create tools         │
-└─────────────────────────────────────────────────┘
-```
+---
 
 ## Quick Start
 
 ```bash
-# Install
-pip install opensymphony
-
-# Or from source
+# Install from source
 git clone https://github.com/lawcontinue/opensymphony.git
 cd opensymphony
 pip install -e ".[dev]"
 
-# Run tests (offline subset; add -m network for the live-LLM ones)
-pytest -m "not network"
+# Optional: install with the multi-track Textual TUI
+pip install -e ".[tui]"
 
-# Start the API server
-python -m opensymphony.kernel
+# Run the offline test suite & linter
+ruff check opensymphony tests
+pytest -q -W error::pytest.PytestUnraisableExceptionWarning
 ```
 
-The gateway binds `0.0.0.0:8000` by default. Customize host/port with flags:
+### CLI Entrypoints (`symphony`)
 
 ```bash
-python -m opensymphony.kernel --host 127.0.0.1 --port 18792
+# 1. Start the persistent headless HTTP/SSE daemon (loopback by default, auto-generates 0600 token)
+symphony serve --host 127.0.0.1 --port 18792
 
-# Other flags: --souls-dir, --data-dir, --log-level, --routing-preset
+# 2. Submit a single task (plan mode is default; use --mode build to enable writes)
+symphony run --workspace /path/to/project --mode plan "Inspect the repository layout"
+
+# 3. Launch the interactive multi-track Textual TUI (requires `pip install -e ".[tui]"`)
+symphony tui --workspace /path/to/project --mode plan
 ```
 
-`--routing-preset` picks the provider routing table: `default` (cloud
-providers) or `r1` (Mac-mini / mlx_lm primary).
+### Versioned `/v1` API Surface (excerpt)
 
-Serving the app under uvicorn directly is possible, but **not** with
-`--factory`: `create_app()` takes a live kernel, so the factory form is
-invoked with no arguments and fails. Build the app explicitly instead:
-
-```python
-from opensymphony.kernel import SymphonyKernel
-from opensymphony.gateway.http import create_app
-
-kernel = SymphonyKernel(souls_dir="souls", data_dir="data")
-kernel.start()
-app = create_app(kernel)      # hand `app` to uvicorn
-```
-
-### Gateway Endpoints (excerpt)
+All `/v1/*` endpoints (except `/v1/health`) require `Authorization: Bearer <token>` and enforce `Host`/`Origin` DNS-rebinding guards.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET`  | `/health` | liveness, provider list, soul/tool counts |
-| `GET`  | `/souls` | list loaded souls |
-| `POST` | `/chat` | send a message to a soul (`{"message": "...", "soul_id": "default"}`) |
-| `POST` | `/human/chat` | human-facing chat via IntentBridge (`{"message": "...", "user_id": "..."}`) |
-| `POST` | `/pipeline/run` | run a declarative pipeline |
-| `GET`  | `/governance/health` | governance subsystem status |
-| `GET`  | `/telemetry/summary` | today's LLM/tool/error counters |
-| `GET`  | `/skills` | skills registry |
+| `GET` | `/v1/health` | Unauthenticated liveness probe (`{"status": "ok"}`) |
+| `GET` | `/v1/status` | Version, provider readiness, roles, active runs, honest boundaries |
+| `POST` | `/v1/sessions` | Create a workspace-scoped session (`plan` / `build`, `trusted` / `untrusted`) |
+| `GET` | `/v1/sessions/{id}/messages` | Paginated persistent session conversation history |
+| `POST` | `/v1/sessions/{id}/handoff_clean` | Create a clean, audited handoff session |
+| `POST` | `/v1/sessions/{id}/runs` | Start a `single` or `dag` run |
+| `GET` | `/v1/runs/{id}/events` | Lossless SSE event stream (`Last-Event-ID` replay) |
+| `GET` | `/v1/runs/{id}/telemetry` | Per-role/model token, cost, `prefix_hash`, tool & taint telemetry |
+| `GET` | `/v1/approvals/pending` | List pending HITL / `SHIELD_THEN_ASK` approvals |
+| `POST` | `/v1/approvals/{id}/decide` | Atomic approval decision (`allow_once`, `allow_for_run_scope`, `deny`, `escalate_to_shield`) |
 
-For the full endpoint list, see `opensymphony/gateway/http.py` — every HTTP
-handler is decorated with `@app.get` / `@app.post` / `@app.delete`, plus one
-WebSocket route (`/bridge`) via `@app.websocket_route`.
+### Trusted Configuration (`~/.config/opensymphony/symphony.yaml`)
 
-### Provider configuration
+Security-sensitive settings (`providers`, `roles`, `governance`, `workspace.allowed_roots`) are loaded **exclusively** from the host's trusted config file (`$XDG_CONFIG_HOME/opensymphony/symphony.yaml`, defaulting to `~/.config/opensymphony/symphony.yaml` on POSIX or `%APPDATA%\opensymphony\symphony.yaml` on Windows; checked for regular file, owner, and non-group/world-writable permissions on POSIX). Untrusted repository `symphony.yaml` files may only customize non-sensitive overrides (`default_role_models` for non-judge roles, `method_cards`, `search_ignore_globs`, `extra_deny_globs`) and are rejected if they attempt to override security keys.
 
-The gateway picks up LLM credentials from environment variables
-(`opensymphony/llm/router.py` → `create_router_from_env()`):
+---
 
-```bash
-export MIMO_API_KEY=...        # MiMo
-export DEEPSEEK_API_KEY=...    # DeepSeek
-export MOONSHOT_API_KEY=...    # Kimi / Moonshot
-export ZHIPU_API_KEY=...       # GLM / Zhipu
-export MINIMAX_API_KEY=...     # MiniMax
+## Honest Security Boundaries
 
-# Optional: point a provider at a different endpoint
-export MIMO_BASE_URL=https://token-plan-cn.xiaomimimo.com/v1
+OpenSymphony prints and exposes its explicit security boundaries via `/v1/status`:
 
-# Optional: local OpenAI-compatible server
-export LOCAL_LLM_URL=http://localhost:8080
-export ENABLE_LOCAL_LLM=1     # register it even when it is not up yet
+1. **Application-level governance, not a kernel sandbox**: OpenSymphony provides mandatory `ExecutionGate`, workspace path/symlink guards, SSRF IP pinning, and env-scrubbed `Scout` subprocess isolation — **not** Linux namespace / seccomp / Landlock / MicroVM isolation. Wrap untrusted workloads in Docker / Firecracker / Kata when kernel isolation is required.
+2. **Same-UID host boundary**: `0700`/`0600` permissions protect state/DB/token files from other OS users, not from malicious processes running under the same OS user.
+3. **Subprocess parser boundary**: Env-scrubbed subprocess isolation prevents host API key leakage and privileged tool access, but does not isolate native parser RCE from same-UID filesystem/socket access.
+4. **Out-of-band scripts**: Running untrusted repository scripts manually outside OpenSymphony is out of scope.
 
-# Optional: remote mlx_lm server (R1 profile)
-export R1_LLM_URL=http://your-mac-mini:8080
-```
-
-Only providers with a key (or an explicit URL) are registered, so the router
-does not log connection-refused noise for providers you have not configured.
-
-### Gateway authentication (optional)
-
-By default the gateway listens without authentication. To require an API key
-on every request, set `SYMPHONY_API_KEY` before starting the kernel — clients
-must then send `Authorization: Bearer <key>`. Recommended whenever the gateway
-binds to an interface other than localhost.
-
-> **Windows note:** external CLIs (e.g. the Jimeng CLI) are resolved from
-> `DREAMINA_CLI`, `PATH`, and `~/.dreamina_cli/bin`. Batch files (`.bat` /
-> `.cmd`) are deliberately refused — `cmd.exe` argument quoting makes them
-> unsafe to call with LLM-authored arguments. If your CLI is installed only as
-> a `.cmd` shim (npm/scoop style), point `DREAMINA_CLI` at the real
-> executable it wraps.
-
-### Example: Define a Soul
-
-```yaml
-# souls/my_agent.yaml
-id: my_agent
-name: MyAgent
-archetype: Code Reviewer
-
-thinking_framework: |
-  You are a code reviewer focused on security and correctness.
-  Rules:
-  1. Flag any unvalidated user input
-  2. Check for race conditions in concurrent code
-  3. Prefer readability over cleverness
-
-values:
-  - Security first
-  - Evidence-based review
-  - Constructive feedback
-```
-
-### Example: Use the API
-
-```python
-from opensymphony.agents.soul import Soul
-from opensymphony.agents.soul_compiler import compile_soul
-from opensymphony.kernel import SymphonyKernel
-
-# Load a soul
-soul = Soul.from_yaml("souls/my_agent.yaml")
-prompt = compile_soul(soul, output_mode="agent")
-
-# Create kernel with governance
-kernel = SymphonyKernel()
-kernel.load_souls("souls/")
-
-# Chat with an agent
-response = kernel.chat("my_agent", "Review this function for security issues...")
-print(response)
-```
-
-## Core Concepts
-
-### 🎭 Soul System
-
-Agents are defined by YAML soul files with identity, thinking framework, values, and veto conditions. Souls compile into behavioral constraints that persist across conversations.
-
-**13 built-in souls**: themis, athena, crit, shield, code, novelist, screenwriter, tech_blogger, legal_writer, social_copy, drama_director, reflector, default.
-
-### ⚖️ Governance Layer
-
-| Mechanism | Description |
-|-----------|-------------|
-| **Voting** | Multi-agent voting with configurable timeout and majority rules |
-| **Precedent** | Past decisions become searchable, reusable precedents |
-| **Defense** | Risk assessment classifies actions (safe/risky/dangerous) |
-| **HITL** | Human-in-the-loop confirmation for high-risk operations |
-
-### 🔧 Tool Workshop
-
-Agents can create, test, and deploy their own Python tools at runtime — no human intervention needed.
-
-### 💾 Three-Tier Memory
-
-| Tier | Storage | Use Case |
-|------|---------|----------|
-| L1 | In-memory | Current conversation context |
-| L2 | SQLite | Experience database with search |
-| L3 | Cloud API | Long-term persistent memory |
-
-## Requirements
-
-- Python 3.11+
-- Optional: 16GB+ RAM for local LLM inference
-- Optional: NVIDIA GPU for local models
+---
 
 ## Project Structure
 
 ```
 opensymphony/
-├── agents/            # Agent core + Soul compiler
-├── apps/              # Application modules (novel pipeline, content factory)
-├── gateway/           # HTTP + WebSocket + Human adapters
-├── governance/        # Voting, precedent, defense, HITL
-├── kernel.py          # Core orchestration
-├── llm/               # LLM router (cloud + local)
-├── memory/            # Three-tier memory (L1/L2/L3)
-├── pipeline.py        # Declarative pipeline engine
-├── runtime/           # Agent pool + scheduler + sandbox
-├── session.py         # Session management
-├── skill_registry.py  # Dynamic skill loading
-├── telemetry.py       # Observability
-├── tools/             # Production tools + workshop
-└── utils/             # Shared helpers (CLI lookup, hardened download, path safety)
+├── cli.py               # `symphony serve`, `symphony run`, `symphony tui`
+├── config.py            # Two-tier trusted/project config validation
+├── models.py            # Immutable domain models (Principal, TaintRef, ToolInvocation, ...)
+├── governance/          # ExecutionGate, ToolRegistry, TaintEngine, ApprovalManager, PrecedentStore, Budget
+├── llm/                 # Heterogeneous ModelRouter (OpenAI-compat, Anthropic, local)
+├── roles/               # Built-in role protocol templates (defaults.yaml)
+├── runtime/             # SymphonyEngine, PrefixBuilder, worker loop, DAG executor, Scout runner
+├── server/              # FastAPI /v1 routes, Bearer auth, Host/Origin guards, SSE EventBroker
+├── storage/             # SQLite WAL engine, schema, SecretRegistry redaction
+├── tools/               # Capability-gated FS/web tools, WorkspacePathGuard, AsyncNetGuard
+├── tui/                 # Optional lazy-loaded multi-track Textual TUI (`[tui]`)
+└── utils/               # Cross-platform path safety helpers
+docs/
+├── m1-spec.md           # M1/v0.4 technical specification
+├── roadmap.md           # v0.4 -> v1.0 governance kernel roadmap
+└── audit-summary.md     # Shield + Crit dual-audit summary & v0.2 regression handoff
+examples/legacy_v02/     # Archived v0.2 reference code & tests
 ```
+
+## Documentation & Migration
+
+- **Technical Specification**: [docs/m1-spec.md](docs/m1-spec.md)
+- **Roadmap (v0.4 → v1.0)**: [docs/roadmap.md](docs/roadmap.md)
+- **Dual-Audit Summary & v0.2 Regression Handoff**: [docs/audit-summary.md](docs/audit-summary.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
+- **Legacy v0.2**: Previous `SymphonyKernel` / `opensymphony.gateway` code is archived under `examples/legacy_v02/` (and preserved on `main` prior to v0.4).
 
 ## License
 
