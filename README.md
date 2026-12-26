@@ -142,6 +142,7 @@ opensymphony/
 docs/
 ├── m1-spec.md           # M1/v0.4 technical specification
 ├── roadmap.md           # v0.4 -> v1.0 governance kernel roadmap
+├── ecosystem-contract.md # Three-repo contract (opensymphony · agora · hippo)
 └── audit-summary.md     # Shield + Crit dual-audit summary & v0.2 regression handoff
 examples/legacy_v02/     # Archived v0.2 reference code & tests
 ```
@@ -150,6 +151,7 @@ examples/legacy_v02/     # Archived v0.2 reference code & tests
 
 - **Technical Specification**: [docs/m1-spec.md](docs/m1-spec.md)
 - **Roadmap (v0.4 → v1.0)**: [docs/roadmap.md](docs/roadmap.md)
+- **Three-Repo Ecosystem Contract**: [docs/ecosystem-contract.md](docs/ecosystem-contract.md)
 - **Dual-Audit Summary & v0.2 Regression Handoff**: [docs/audit-summary.md](docs/audit-summary.md)
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 - **Legacy v0.2**: Previous `SymphonyKernel` / `opensymphony.gateway` code is archived under `examples/legacy_v02/` (and preserved on `main` prior to v0.4).

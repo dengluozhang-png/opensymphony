@@ -3,6 +3,7 @@
 > **Primary Positioning**: Open-source **Team / Multi-Agent Backend Governance Kernel** — a headless, versioned `/v1` HTTP + SSE orchestration engine enforcing mandatory `ExecutionGate`, taint tracking, approval FSMs, durable audit logs, and controlled external extensions.
 >
 > Every milestone is gated by offline/CI regression tests and independent **Shield (Security)** + **Crit (Technical)** dual audits.
+> For the three-repository unification contract (`opensymphony` · `agora-governance` · `hippo`), see [ecosystem-contract.md](ecosystem-contract.md).
 
 ---
 
