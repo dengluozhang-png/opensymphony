@@ -1292,12 +1292,126 @@ async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_pat
                 workspace_root=str(ws),
                 principal=Principal(id="local"),
                 tool_name="file_write",
-                params={"path": "app.py", "content": "updated\n", "expected_sha256": new_sha},
+                params={
+                    "path": "app.py",
+                    "content": "updated\n",
+                    "overwrite": False,
+                    "expected_sha256": new_sha,
+                },
             ),
             run_state,
         )
         assert ok_sha.ok
         assert target.read_text(encoding="utf-8") == "updated\n"
+
+        # 4. overwrite=False MUST succeed when creating a brand new file, then refuse second write.
+        create_new = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "brand_new.txt", "content": "first\n", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert create_new.ok
+        assert (ws / "brand_new.txt").read_text(encoding="utf-8") == "first\n"
+
+        refuse_second = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "brand_new.txt", "content": "second\n", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert refuse_second.status == "error"
+
+        # 5. Empty existing file is still treated as existing under overwrite=False.
+        (ws / "empty.txt").write_bytes(b"")
+        refuse_empty = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "empty.txt", "content": "x", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert refuse_empty.status == "error"
+
+        # 6. expected_sha256 rejects '<absent>' sentinel & invalid non-hex; missing reports 'missing'.
+        for bad_val in ("<absent>", "not-a-sha", "abc123"):
+            bad_fmt = await gate.execute(
+                ToolInvocation(
+                    run_id=rid,
+                    worker_id=wid,
+                    session_id=sid,
+                    role="worker",
+                    trust_zone="privileged",
+                    workspace_root=str(ws),
+                    principal=Principal(id="local"),
+                    tool_name="file_write",
+                    params={"path": "missing.txt", "content": "nope", "expected_sha256": bad_val},
+                ),
+                run_state,
+            )
+            assert bad_fmt.status == "error"
+            assert not (ws / "missing.txt").exists()
+
+        missing_guard = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "missing.txt", "content": "nope", "expected_sha256": "0" * 64},
+            ),
+            run_state,
+        )
+        assert missing_guard.status == "guard_triggered"
+        assert "actual=missing" in missing_guard.error
+        assert missing_guard.metadata["existing_sha256"] is None
+
+        # 7. Overlapping ambiguity ('aa' in 'aaa') is refused without mutating the file.
+        (ws / "overlap.txt").write_text("aaa", encoding="utf-8")
+        ov_res = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_edit",
+                params={"path": "overlap.txt", "old_text": "aa", "new_text": "B"},
+            ),
+            run_state,
+        )
+        assert ov_res.status == "error"
+        assert ov_res.metadata["match_count"] == 2
+        assert (ws / "overlap.txt").read_text(encoding="utf-8") == "aaa"
     finally:
         await storage.stop()
 

@@ -56,7 +56,7 @@ PrecedentSource = Literal["policy", "human_approved", "auto_observed"]
 | `risk_level` | `RiskLevel` | Yes | Effective risk after dynamic `P0` target escalation |
 | `normalized_scope` | `str` | Yes | Exact relative POSIX path/prefix (no `*`, `?`, `[`, `]`, `..`) or exact `mcp__...` tool name |
 | `tainted` | `bool` | Yes | Fail-closed: callers must pass explicitly |
-| `taint_ids` | `tuple[str, ...]` | Yes | Immutable provenance IDs |
+| `taint_ids` | `tuple[str, ...]` | Yes | Immutable provenance IDs (`frozenset[str]` inside `opensymphony` `ToolInvocation`) |
 | `privileged_data_accessed` | `bool` | Yes | Tracks trusted-workspace reads for Lethal Trifecta |
 | `mode` | `Literal["plan", "build"]` | Yes | Live run mode snapshot |
 
@@ -73,6 +73,7 @@ PrecedentSource = Literal["policy", "human_approved", "auto_observed"]
 | `approved` | `bool` | `False` = `DENY` (unconditional override); `True` = `ALLOW` |
 | `reasoning` | `str` | Redacted, prefixed with `[principal.id]` |
 | `expires_at` | `float \| None` | Finite UTC timestamp or `None` |
+| `created_at` | `float` | Creation UTC timestamp |
 | `prev_hash` / `entry_hash` | `str` | Optional full SHA-256 chain fields (required in `agora-governance`) |
 
 ### 3.3 `MemoryRecallItem` (advisory-only from `hippo`)

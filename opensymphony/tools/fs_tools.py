@@ -14,6 +14,7 @@ from .path_guard import PathGuardError, WorkspacePathGuard
 _MAX_FILES_SCANNED = 10_000
 _MAX_REGEX_LEN = 256
 _BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*(\\[1-9]|\(\?P=)")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _unsafe_regex_reason(pattern: str) -> str | None:
@@ -119,7 +120,9 @@ class FileReadTool(BaseTool):
 
 
 def _find_match_lines(content: str, needle: str, *, max_lines: int = 50) -> tuple[int, list[int]]:
-    """Return ``(total_count, sample_1based_lines)`` for non-overlapping exact matches."""
+    """Return ``(total_count, sample_1based_lines)`` including overlapping exact matches."""
+    if not needle:
+        return 0, []
     count = 0
     lines: list[int] = []
     pos = 0
@@ -130,7 +133,7 @@ def _find_match_lines(content: str, needle: str, *, max_lines: int = 50) -> tupl
         count += 1
         if len(lines) < max_lines:
             lines.append(content.count("\n", 0, idx) + 1)
-        pos = idx + len(needle)
+        pos = idx + 1
     return count, lines
 
 
@@ -162,16 +165,25 @@ class FileWriteTool(BaseTool):
         if not isinstance(overwrite, bool):
             return ToolResult(status="error", error="overwrite must be a boolean")
         expected_sha = params.get("expected_sha256")
-        if expected_sha is not None and (not isinstance(expected_sha, str) or not expected_sha.strip()):
-            return ToolResult(status="error", error="expected_sha256 must be a non-empty string")
-        expected_sha_norm = expected_sha.strip().lower() if isinstance(expected_sha, str) else None
+        expected_sha_norm: str | None = None
+        if expected_sha is not None:
+            if not isinstance(expected_sha, str):
+                return ToolResult(status="error", error="expected_sha256 must be a string")
+            candidate = expected_sha.strip().lower()
+            if not _SHA256_HEX_RE.match(candidate):
+                return ToolResult(
+                    status="error",
+                    error="expected_sha256 must be a 64-char hex SHA-256 digest",
+                )
+            expected_sha_norm = candidate
 
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         data = content.encode("utf-8")
         try:
             if not overwrite or expected_sha_norm is not None:
                 existing_sha = await asyncio.to_thread(guard.file_sha256, raw_path)
-                if not overwrite and existing_sha:
+                file_exists = bool(existing_sha and existing_sha != "<absent>")
+                if not overwrite and expected_sha_norm is None and file_exists:
                     return ToolResult(
                         status="error",
                         error=(
@@ -180,15 +192,17 @@ class FileWriteTool(BaseTool):
                         ),
                         metadata={"existing_sha256": existing_sha},
                     )
-                if expected_sha_norm is not None and existing_sha.lower() != expected_sha_norm:
+                if expected_sha_norm is not None and (
+                    not file_exists or existing_sha.lower() != expected_sha_norm
+                ):
                     return ToolResult(
                         status="guard_triggered",
                         error=(
                             f"File content mismatch for {raw_path!r}: "
                             f"expected sha256={expected_sha_norm[:12]}..., "
-                            f"actual={existing_sha[:12] if existing_sha else 'missing'}"
+                            f"actual={existing_sha[:12] if file_exists else 'missing'}"
                         ),
-                        metadata={"existing_sha256": existing_sha},
+                        metadata={"existing_sha256": existing_sha if file_exists else None},
                     )
             rel_posix, digest = await asyncio.to_thread(guard.atomic_write_bytes, raw_path, data)
         except PathGuardError as exc:
