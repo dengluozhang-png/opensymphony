@@ -404,6 +404,8 @@ async def test_cardforge_method_cards_prefix_stability_and_nonblocking_soft_lint
                 "method_card_provider": True,
                 "soft_lint_hooks_count": 2,
                 "human_precedents_enabled": True,
+                "precedent_backend": False,
+                "memory_recall_provider": False,
             }
 
             sess = await client.create_session(str(ws), mode="plan", workspace_trust="trusted")

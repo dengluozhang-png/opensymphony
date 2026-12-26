@@ -23,11 +23,16 @@ from ..config import (
 from ..extensions import (
     MAX_METHOD_CARDS,
     METHOD_CARD_ID_RE,
+    PRECEDENT_MIRROR_TIMEOUT_S,
+    MemoryRecallProvider,
     MethodCardError,
     MethodCardProvider,
+    PrecedentBackend,
     SoftLintHook,
     resolve_method_cards_context,
     run_soft_lint_hooks,
+    safe_recall_advisory,
+    safe_store_clean_summary,
 )
 from ..governance import (
     ApprovalManager,
@@ -75,6 +80,8 @@ class SymphonyEngine:
         use_scout_subprocess: bool = True,
         method_card_provider: MethodCardProvider | None = None,
         soft_lint_hooks: list[SoftLintHook] | None = None,
+        precedent_backend: PrecedentBackend | None = None,
+        memory_recall_provider: MemoryRecallProvider | None = None,
     ) -> None:
         self.config = config
         self.strict_startup = strict_startup
@@ -83,6 +90,8 @@ class SymphonyEngine:
         self.config_path = (config_path or default_trusted_config_path()).resolve()
         self.method_card_provider = method_card_provider
         self.soft_lint_hooks: list[SoftLintHook] = list(soft_lint_hooks or [])
+        self.precedent_backend = precedent_backend
+        self.memory_recall_provider = memory_recall_provider
 
         from ..server.sse import EventBroker
 
@@ -405,6 +414,15 @@ class SymphonyEngine:
             "user",
             {"text": clean_prompt, "handoff_from": session_id, "declassified_by": principal.id},
         )
+        if self.memory_recall_provider is not None:
+            redacted_summary = self.storage.redactor.redact_text(clean_prompt)
+            await safe_store_clean_summary(
+                self.memory_recall_provider,
+                session_id=new_sid,
+                text=redacted_summary,
+                principal_id=principal.id,
+                parent_session_id=session_id,
+            )
         return await self.get_session(new_sid)
 
     async def start_run(
@@ -1029,7 +1047,26 @@ class SymphonyEngine:
                 expires_at=expires_at,
                 tool_side_effect=manifest.side_effect,
             )
-            return rec.to_dict()
+            payload = rec.to_dict()
+            if self.precedent_backend is not None:
+                try:
+                    # Note: asyncio.wait_for cannot cancel an already-running thread inside
+                    # asyncio.to_thread; a timed-out write may finish asynchronously in the background.
+                    entry_hash = await asyncio.wait_for(
+                        self.precedent_backend.record_precedent(payload),
+                        timeout=PRECEDENT_MIRROR_TIMEOUT_S,
+                    )
+                    payload["backend_synced"] = True
+                    payload["backend_entry_hash"] = entry_hash
+                except Exception as exc:
+                    if not approved:
+                        raise EngineError(
+                            "DENY precedent saved locally in SQLite but failed to mirror "
+                            f"to precedent_backend: {type(exc).__name__}",
+                            503,
+                        ) from exc
+                    payload["backend_synced"] = False
+            return payload
         except PrecedentError as exc:
             raise EngineError(str(exc), exc.status_code) from exc
 
@@ -1060,9 +1097,48 @@ class SymphonyEngine:
     ) -> dict[str, Any]:
         try:
             await self.precedents.revoke_precedent(precedent_id, principal=principal)
-            return {"id": precedent_id, "revoked": True}
+            result: dict[str, Any] = {"id": precedent_id, "revoked": True}
+            if self.precedent_backend is not None:
+                actor = principal.id if principal is not None else "unknown"
+                try:
+                    synced = await asyncio.wait_for(
+                        self.precedent_backend.record_revocation(
+                            precedent_id, principal_id=actor
+                        ),
+                        timeout=PRECEDENT_MIRROR_TIMEOUT_S,
+                    )
+                    result["backend_synced"] = bool(synced)
+                except Exception:  # noqa: BLE001 — local SQLite revocation is authoritative
+                    result["backend_synced"] = False
+            return result
         except PrecedentError as exc:
             raise EngineError(str(exc), exc.status_code) from exc
+
+    async def recall_advisory_memory(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        min_confidence: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Advisory-only cross-session memory lookup (never grants ALLOW or enters gate)."""
+        items = await safe_recall_advisory(
+            self.memory_recall_provider,
+            query,
+            top_k=top_k,
+            min_confidence=min_confidence,
+        )
+        return [
+            {
+                "memory_id": it.memory_id,
+                "kind": it.kind,
+                "text": it.text,
+                "confidence": it.confidence,
+                "parent_version": it.parent_version,
+                "overruled": it.overruled,
+            }
+            for it in items
+        ]
 
     def list_mcp_servers(self) -> list[dict[str, Any]]:
         return self.mcp_bridge.describe_servers()
@@ -1088,6 +1164,8 @@ class SymphonyEngine:
                 "method_card_provider": self.method_card_provider is not None,
                 "soft_lint_hooks_count": len(self.soft_lint_hooks),
                 "human_precedents_enabled": True,
+                "precedent_backend": self.precedent_backend is not None,
+                "memory_recall_provider": self.memory_recall_provider is not None,
             },
             "mcp_servers": self.mcp_bridge.summary(),
             "honest_security_boundaries": list(HONEST_SECURITY_BOUNDARIES),

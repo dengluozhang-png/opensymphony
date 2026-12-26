@@ -113,5 +113,6 @@ Adapters attach cleanly without modifying core `ExecutionGate` invariants (mirro
 3. **`hippo`**:
    - Fix `_approved_cache` cold-start `NameError`, include `governance/` in package & CI, add ambiguity guard to semantic `memory_forget`.
    - Preserve full cross-day SHA-256 chain + `verify_chain()`; expose read-only `MemoryRecallItem` schema + `hippo.eval` parent-vs-child regression checks.
-4. **Optional adapter integration (`opensymphony[agora,hippo]`)**:
+4. **Optional adapter integration (`opensymphony[agora,hippo]`) *(implemented on `m3-ecosystem`)***:
    - Wire optional extras in `pyproject.toml`, add joint end-to-end tests proving: (a) `hippo` recall never produces `ALLOW`, (b) `agora` `DENY` propagates and `verify_chain()` passes, (c) removing both extras leaves standalone `opensymphony` 100% functional.
+   - Lifecycle note: `SymphonyEngine.stop()` does not own externally injected providers, so callers constructing `HippoMemoryRecallProvider` must call `await provider.close()` on shutdown.
