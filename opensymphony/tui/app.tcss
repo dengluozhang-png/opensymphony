@@ -1,0 +1,188 @@
+/* OpenSymphony M2 Multi-Track TUI Stylesheet (OpenCode-inspired dark workspace) */
+
+Screen {
+    background: #0f1419;
+    color: #e6edf3;
+}
+
+#top-bar {
+    height: 3;
+    dock: top;
+    background: #161b22;
+    border-bottom: solid #30363d;
+    padding: 0 2;
+    content-align: left middle;
+}
+
+#top-title {
+    width: auto;
+    text-style: bold;
+    color: #58a6ff;
+    margin-right: 2;
+}
+
+#badge-trust, #badge-mode, #badge-taint, #badge-run, #badge-telemetry {
+    width: auto;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+.badge-clean {
+    background: #1b4332;
+    color: #95d5b2;
+}
+
+.badge-tainted {
+    background: #5c1a1b;
+    color: #ffadad;
+    text-style: bold;
+}
+
+.badge-plan {
+    background: #1d3557;
+    color: #a8dadc;
+}
+
+.badge-build {
+    background: #7f4f24;
+    color: #ffe5b4;
+    text-style: bold;
+}
+
+.badge-neutral {
+    background: #21262d;
+    color: #c9d1d9;
+}
+
+#workspace-row {
+    height: 1fr;
+}
+
+#sidebar {
+    width: 30;
+    background: #13181f;
+    border-right: solid #30363d;
+    padding: 1 1;
+}
+
+.sidebar-heading {
+    color: #8b949e;
+    text-style: bold;
+    margin-top: 1;
+    margin-bottom: 0;
+}
+
+#session-list, #track-list {
+    height: 1fr;
+    background: #0f1419;
+    border: solid #21262d;
+    margin-bottom: 1;
+}
+
+#main-pane {
+    width: 1fr;
+    height: 1fr;
+    padding: 0 1;
+}
+
+#track-tabs {
+    height: 1fr;
+}
+
+#all-tracks-log, #telemetry-view {
+    height: 1fr;
+    background: #0d1117;
+    border: solid #21262d;
+    padding: 0 1;
+}
+
+.worker-log {
+    width: 1fr;
+    height: auto;
+}
+
+#composer-bar {
+    height: 3;
+    dock: bottom;
+    background: #161b22;
+    border-top: solid #30363d;
+    padding: 0 1;
+}
+
+#prompt-input {
+    width: 1fr;
+}
+
+#status-bar {
+    height: 1;
+    dock: bottom;
+    background: #0b0f14;
+    color: #8b949e;
+    padding: 0 2;
+}
+
+/* Modal screens */
+ApprovalScreen, HandoffCleanScreen {
+    align: center middle;
+}
+
+#approval-dialog, #handoff-dialog {
+    width: 78;
+    height: auto;
+    max-height: 85%;
+    background: #161b22;
+    border: thick #f85149;
+    padding: 1 2;
+}
+
+#handoff-dialog {
+    border: thick #d29922;
+}
+
+#approval-title, #handoff-title {
+    text-style: bold;
+    color: #ffadad;
+    margin-bottom: 1;
+}
+
+#handoff-title {
+    color: #ffe5b4;
+}
+
+#approval-meta, #handoff-warning {
+    color: #c9d1d9;
+    margin-bottom: 1;
+}
+
+#approval-diff {
+    height: 10;
+    background: #0d1117;
+    border: solid #30363d;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#approval-error {
+    color: #f85149;
+    margin-bottom: 1;
+}
+
+.worker-scroll {
+    height: 1fr;
+    background: #0d1117;
+    border: solid #21262d;
+    padding: 0 1;
+}
+
+#scope-input, #handoff-input {
+    margin-bottom: 1;
+}
+
+#approval-actions, #handoff-actions {
+    height: 3;
+    align: right middle;
+}
+
+#approval-actions Button, #handoff-actions Button {
+    margin-left: 1;
+}

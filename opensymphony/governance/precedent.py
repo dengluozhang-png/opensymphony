@@ -1,128 +1,143 @@
-"""Precedent — lightweight precedent store (SQLite-backed)."""
+"""Scoped, policy-only precedent matcher (DENY > ALLOW, never relaxes TAINTED/P0)."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import time
-import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+
+from ..config import PolicyPrecedentConfig, normalize_precedent_scope
+from ..models import RiskLevel, canonical_json, normalize_key, sha256_text
+from ..storage.db import StorageEngine
 
 
-@dataclass
-class Precedent:
-    """A stored decision precedent for future reference."""
-    id: str = ""
-    description: str = ""
-    category: str = ""  # "security", "architecture", "resource", "workflow"
-    approved: bool = True
-    reasoning: str = ""
-    conditions: list[str] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
-    weight: float = 1.0  # 0.0 - 5.0
-    citation_count: int = 0
-    created_at: float = 0.0
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self):
-        if not self.id:
-            self.id = uuid.uuid4().hex[:12]
-        if not self.created_at:
-            self.created_at = time.time()
+@dataclass(frozen=True)
+class PrecedentMatch:
+    id: str
+    source: str
+    approved: bool
+    reasoning: str
 
 
 class PrecedentStore:
-    """SQLite-backed precedent store with text search."""
+    """Read-only policy precedent evaluator for M1.
 
-    def __init__(self, db_path: Path | str = "data/precedents.db"):
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_tables()
+    Invariants:
+    - Strictly evaluates ``source='policy'`` precedents in M1 (``human_approved``
+      and ``auto_observed`` are ignored).
+    - ``DENY`` (``approved=0``) applies even on ``P0`` and ``TAINTED`` invocations
+      and always overrides ``ALLOW``.
+    - ``ALLOW`` never relaxes ``TAINTED``, ``P0``, ``external_net``, or path/net guards.
+    """
 
-    def _init_tables(self):
-        self._conn.executescript("""
-            CREATE TABLE IF NOT EXISTS precedents (
-                id TEXT PRIMARY KEY,
-                description TEXT NOT NULL,
-                category TEXT NOT NULL,
-                approved INTEGER NOT NULL,
-                reasoning TEXT,
-                conditions TEXT,
-                tags TEXT,
-                weight REAL DEFAULT 1.0,
-                citation_count INTEGER DEFAULT 0,
-                created_at REAL NOT NULL,
-                metadata TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_prec_category ON precedents(category);
-            CREATE INDEX IF NOT EXISTS idx_prec_tags ON precedents(tags);
-        """)
+    def __init__(self, storage: StorageEngine) -> None:
+        self.storage = storage
 
-    def store(self, prec: Precedent) -> str:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO precedents "
-            "(id, description, category, approved, reasoning, conditions, tags, weight, "
-            "citation_count, created_at, metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (prec.id, prec.description, prec.category, int(prec.approved), prec.reasoning,
-             json.dumps(prec.conditions), json.dumps(prec.tags), prec.weight,
-             prec.citation_count, prec.created_at, json.dumps(prec.metadata)),
-        )
-        self._conn.commit()
-        return prec.id
+    async def seed_policy_precedents(self, policies: list[PolicyPrecedentConfig]) -> None:
+        if not policies:
+            return
+        now = time.time()
 
-    def search(self, query: str | None = None, category: str | None = None,
-               approved: bool | None = None, limit: int = 10) -> list[Precedent]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        def _seed(conn: sqlite3.Connection) -> None:
+            for p in policies:
+                ws_norm = normalize_key(str(Path(p.workspace_root).resolve())).rstrip("/")
+                scope_norm = normalize_precedent_scope(p.path_scope)
+                pid = (
+                    "pol_"
+                    + sha256_text(
+                        canonical_json(
+                            {
+                                "workspace_root": ws_norm,
+                                "tool_name": p.tool_name,
+                                "path_scope": scope_norm,
+                                "max_risk_level": p.max_risk_level,
+                                "approved": bool(p.approved),
+                            }
+                        )
+                    )[:16]
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO precedents "
+                    "(id, source, workspace_root, tool_name, path_scope, max_risk_level, "
+                    "requires_clean, approved, conditions_json, reasoning, expires_at, created_at) "
+                    "VALUES (?, 'policy', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                    (
+                        pid,
+                        ws_norm,
+                        p.tool_name,
+                        scope_norm,
+                        p.max_risk_level,
+                        int(p.approved),
+                        json.dumps(p.conditions),
+                        self.storage.sanitize_text(p.reasoning, max_bytes=1024),
+                        p.expires_at,
+                        now,
+                    ),
+                )
 
-        if query:
-            clauses.append("(description LIKE ? OR reasoning LIKE ? OR tags LIKE ?)")
-            q = f"%{query}%"
-            params.extend([q, q, q])
-        if category:
-            clauses.append("category = ?")
-            params.append(category)
-        if approved is not None:
-            clauses.append("approved = ?")
-            params.append(int(approved))
+        await self.storage.write_tx(_seed)
 
-        where = " AND ".join(clauses) if clauses else "1=1"
-        sql = f"SELECT * FROM precedents WHERE {where} ORDER BY weight DESC, created_at DESC LIMIT ?"
-        params.append(limit)
+    async def evaluate(
+        self,
+        *,
+        workspace_root_key: str,
+        tool_name: str,
+        rel_path: str,
+        effective_risk: RiskLevel,
+        tainted: bool,
+    ) -> PrecedentMatch | None:
+        now = time.time()
+        ws_key = normalize_key(workspace_root_key).rstrip("/")
+        rel_key = normalize_key(rel_path).lstrip("/")
 
-        rows = self._conn.execute(sql, params).fetchall()
-        return [self._row_to_prec(r) for r in rows]
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
+                "SELECT id, source, path_scope, max_risk_level, requires_clean, approved, reasoning "
+                "FROM precedents "
+                "WHERE source = 'policy' "
+                "AND workspace_root = ? "
+                "AND tool_name = ? "
+                "AND (expires_at IS NULL OR expires_at > ?)",
+                (ws_key, tool_name, now),
+            ).fetchall()
 
-    def cite(self, precedent_id: str) -> None:
-        """Increment citation count."""
-        self._conn.execute(
-            "UPDATE precedents SET citation_count = citation_count + 1 WHERE id = ?",
-            (precedent_id,),
-        )
-        self._conn.commit()
+        rows = await self.storage.read(_query)
+        matched_deny: PrecedentMatch | None = None
+        matched_allow: PrecedentMatch | None = None
 
-    def count(self) -> int:
-        row = self._conn.execute("SELECT COUNT(*) FROM precedents").fetchone()
-        return row[0]
+        risk_rank = {"P2": 0, "P1": 1, "P0": 2}
+        for row in rows:
+            scope = row["path_scope"]
+            hit = rel_key.startswith(scope) if scope.endswith("/") else rel_key == scope
+            if not hit:
+                continue
 
-    def _row_to_prec(self, row: sqlite3.Row) -> Precedent:
-        return Precedent(
-            id=row["id"],
-            description=row["description"],
-            category=row["category"],
-            approved=bool(row["approved"]),
-            reasoning=row["reasoning"] or "",
-            conditions=json.loads(row["conditions"]) if row["conditions"] else [],
-            tags=json.loads(row["tags"]) if row["tags"] else [],
-            weight=row["weight"],
-            citation_count=row["citation_count"],
-            created_at=row["created_at"],
-            metadata=json.loads(row["metadata"]) if row["metadata"] else {},
-        )
+            if not row["approved"]:
+                # DENY applies unconditionally (including P0 and TAINTED) and overrides ALLOW.
+                matched_deny = PrecedentMatch(
+                    id=row["id"],
+                    source=row["source"],
+                    approved=False,
+                    reasoning=row["reasoning"],
+                )
+                break
 
-    def close(self):
-        self._conn.close()
+            # ALLOW never applies to P0 or TAINTED.
+            if effective_risk == "P0" or (tainted and bool(row["requires_clean"])):
+                continue
+            if risk_rank[effective_risk] > risk_rank[row["max_risk_level"]]:
+                continue
+            if matched_allow is None:
+                matched_allow = PrecedentMatch(
+                    id=row["id"],
+                    source=row["source"],
+                    approved=True,
+                    reasoning=row["reasoning"],
+                )
+
+        return matched_deny or matched_allow
+
+
+__all__ = ["PrecedentMatch", "PrecedentStore"]
