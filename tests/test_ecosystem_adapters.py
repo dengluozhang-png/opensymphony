@@ -395,7 +395,28 @@ async def test_joint_real_agora_and_hippo_adapters_e2e(tmp_path: Path):
         agora_backend._store.add(dup_prec)
         reloaded_backend = AgoraPrecedentBackend(agora_db)
         assert len(reloaded_backend._active_ids[deny_rec2["id"]]) == 2
+
+        # Mid-loop OSError during revocation MUST leave un-revoked IDs tracked for retry.
+        orig_overrule = reloaded_backend._store.overrule
+        overrule_calls = 0
+
+        def _flaky_overrule(did: str, reason: str = "") -> bool:
+            nonlocal overrule_calls
+            overrule_calls += 1
+            if overrule_calls == 2:
+                raise OSError("transient disk error")
+            return orig_overrule(did, reason=reason)
+
+        reloaded_backend._store.overrule = _flaky_overrule
+        try:
+            with pytest.raises(OSError, match="transient disk error"):
+                await reloaded_backend.record_revocation(deny_rec2["id"], principal_id="bob")
+        finally:
+            reloaded_backend._store.overrule = orig_overrule
+
+        assert len(reloaded_backend._active_ids[deny_rec2["id"]]) == 1
         assert await reloaded_backend.record_revocation(deny_rec2["id"], principal_id="bob") is True
+        assert deny_rec2["id"] not in reloaded_backend._active_ids
         assert await reloaded_backend.verify_chain() == (True, None)
         assert all(
             p.overruled

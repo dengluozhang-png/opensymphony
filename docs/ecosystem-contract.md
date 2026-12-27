@@ -92,12 +92,13 @@ PrecedentSource = Literal["policy", "human_approved", "auto_observed"]
 
 Adapters attach cleanly without modifying core `ExecutionGate` invariants (mirroring M3a's `MethodCardProvider` pattern):
 
-- **`PrecedentBackend` *(planned for `opensymphony[agora]`)***:
+- **`PrecedentBackend` *(implemented on `m3-ecosystem` as `opensymphony[agora]`)***:
   - Optional async sink/sync mirror for `human_approved` precedents and tamper-evident hash-chain verification (`verify_chain()`).
   - If unreachable on write: fail-closed or queue durably; never silently drop `DENY` precedents.
-- **`MemoryRecallProvider` *(planned for `opensymphony[hippo]`)***:
+- **`MemoryRecallProvider` *(implemented on `m3-ecosystem` as `opensymphony[hippo]`)***:
   - Write path: accepts **only** audited, taint-free summaries emitted by `POST /v1/sessions/{id}/handoff_clean`.
   - Read path: returns bounded `list[MemoryRecallItem]` strictly as advisory context for human approvals / isolated judges (timeout + fail-soft; **never** enters `decide_policy()`).
+- *Packaging note*: Until `agora-governance>=0.1.0` and `hippo-llm>=0.3.2` feature branches are merged and published to PyPI, install locally via `pip install -e ../agora-governance -e ../hippo`.
 
 ---
 

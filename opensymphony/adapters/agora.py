@@ -118,15 +118,23 @@ class AgoraPrecedentBackend:
                 raise RuntimeError(
                     f"Refusing to revoke on corrupted precedent chain: {self._store.load_error}"
                 )
-            active_ids = self._active_ids.pop(precedent_id, [])
+            active_ids = list(self._active_ids.get(precedent_id, ()))
             if not active_ids:
                 return False
             safe_reason = self._redact(reason.strip()) if reason else ""
             note = f"[{principal_id}] {safe_reason}" if safe_reason else f"[{principal_id}] revoked"
             any_revoked = False
-            for active_id in active_ids:
-                if self._store.overrule(active_id, reason=note):
-                    any_revoked = True
+            remaining = list(active_ids)
+            try:
+                for active_id in active_ids:
+                    if self._store.overrule(active_id, reason=note):
+                        any_revoked = True
+                    remaining.remove(active_id)
+            finally:
+                if remaining:
+                    self._active_ids[precedent_id] = remaining
+                else:
+                    self._active_ids.pop(precedent_id, None)
             return any_revoked
 
         async with self._lock:

@@ -21,12 +21,21 @@ All notable changes to this project will be documented in this file.
 - **M3b-1 — Controlled `stdio` MCP Bridge** (`3f1f7b5`, *on `m3-ecosystem`*):
   - Zero-dependency JSON-RPC 2.0 `stdio` client (`opensymphony/mcp/`) with scrubbed env, forbidden sandbox/loader/TLS env blocklist, isolated temp `cwd`, 256 KiB message cap, bounded stdin `drain()` timeout, server-initiated request blocking (anti-sampling + flood cap), `bool`/`NaN` JSON-RPC `id` hardening, anti-Tool-Poisoning, anti-Rug-Pull (`schema_sha256` pinning + restart drift detection), `mcp_output` taint (including `isError=true`), circuit breaker, and lossless `taint_provenance` DB migration.
   - Read-only `GET /v1/mcp/servers` and `/v1/status` MCP summary.
+- **File Write/Edit Disambiguation & Three-Repo Contract** (`5a5e5d1`, `3efe745`, *on `m3-ecosystem`*):
+  - `FileEditTool` refuses ambiguous multi-match edits (returning count and all 1-based match lines, max 50, including overlapping matches) without mutating the file.
+  - `FileWriteTool` adds optional `overwrite: bool = True` and strict 64-hex `expected_sha256` guards (handling `<absent>` sentinel and empty existing files).
+  - Added `docs/ecosystem-contract.md` defining repository boundaries, five non-negotiable invariants, and shared data contracts across `opensymphony` · `agora-governance` · `hippo`.
+- **Optional `[agora,hippo]` Plugin Adapters** (`123b548`, *on `m3-ecosystem`*):
+  - Added optional extras (`agora`, `hippo`, `ecosystem`) in `pyproject.toml` with zero changes to core dependencies.
+  - Added `PrecedentBackend` / `MemoryRecallProvider` protocols, `MemoryRecallItem`, `format_advisory_recall_block()` (strict `nonce`, opening/closing tag escaping, BiDi stripping, total byte cap), and fail-soft `safe_recall_advisory()` / `safe_store_clean_summary()` helpers in `opensymphony/extensions.py`.
+  - Added lazy adapters `opensymphony/adapters/agora.py` (`AgoraPrecedentBackend`, `add()`-before-`overrule()`, multi-ID reload/revocation tracking, optional `redact_fn`) and `opensymphony/adapters/hippo.py` (`HippoMemoryRecallProvider`, clean-only `handoff_clean` writes, caller-managed `close()`).
+  - Wired optional adapter hooks into `SymphonyEngine` (`DENY` mirror failure raises `503` while local SQLite remains authoritative; `handoff_clean` redacts secrets before forwarding).
 - **Docs & Roadmap** (`d2e3921`, `235b839`, *on `m3-ecosystem`*):
   - Rewrote `README.md` for v0.4 (`symphony serve/run/tui`, `/v1` API, honest security boundaries), added `docs/roadmap.md` (`d2e3921`), and added `docs/audit-summary.md` (`235b839`).
 
 ### Security & Fixed
 - Dual-audit remediations across M1 (`536733d`, `39a021c`, `62d8ad8`), M2 (`7f308df`, `e0c5490`), M3a (`064770e`), and M3b-1 (`b3167d4`). See `docs/audit-summary.md`.
-- Windows CI fixes (`0613e76`, `683b8ea`): non-POSIX parent check in `file_sha256`, platform test guards, and normalized POSIX precedent keys.
+- Windows CI fixes (`0613e76`, `683b8ea`, `32fafd3`): non-POSIX parent check in `file_sha256`, platform test guards, normalized POSIX precedent keys, and bytes I/O for LF fixtures in `FileEdit`/`FileWrite` tests.
 - `decide_policy()` strictness composition (`DENY > SHIELD_THEN_ASK > ASK > ALLOW`) so `external_net` `P0`/`P1` tools cannot downgrade `DENY` or `SHIELD_THEN_ASK` to `ASK`.
 - Ported core v0.2 regression assertions (`tests/test_v02_regression_handoff.py`): default-on TLS verification (`_resolve_tls_verify`) and safe structured tool-call JSON argument parsing without silent path corruption.
 

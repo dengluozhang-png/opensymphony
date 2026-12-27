@@ -67,6 +67,10 @@ pip install -e ".[dev]"
 # Optional: install with the multi-track Textual TUI
 pip install -e ".[tui]"
 
+# Optional: ecosystem adapters (`[agora]`, `[hippo]`, `[ecosystem]`)
+# Until the sibling feature branches are published to PyPI, install locally:
+pip install -e ../agora-governance -e ../hippo
+
 # Run the offline test suite & linter
 ruff check opensymphony tests
 pytest -q -W error::pytest.PytestUnraisableExceptionWarning
@@ -125,9 +129,10 @@ OpenSymphony prints and exposes its explicit security boundaries via `/v1/status
 
 ```
 opensymphony/
+├── adapters/            # Optional lazy ecosystem adapters ([agora], [hippo], [ecosystem])
 ├── cli.py               # `symphony serve`, `symphony run`, `symphony tui`
 ├── config.py            # Two-tier trusted/project config & MCP policy validation
-├── extensions.py        # CardForge method_cards & concurrent non-blocking soft_lint hooks
+├── extensions.py        # CardForge hooks, PrecedentBackend & MemoryRecallProvider protocols
 ├── models.py            # Immutable domain models (Principal, TaintRef, ToolInvocation, ...)
 ├── governance/          # ExecutionGate, ToolRegistry, TaintEngine, ApprovalManager, PrecedentStore, Budget
 ├── llm/                 # Heterogeneous ModelRouter (OpenAI-compat, Anthropic, local)
@@ -136,7 +141,7 @@ opensymphony/
 ├── runtime/             # SymphonyEngine, PrefixBuilder, worker loop, DAG executor, Scout runner
 ├── server/              # FastAPI /v1 routes, Bearer auth, Host/Origin guards, SSE EventBroker
 ├── storage/             # SQLite WAL engine, schema & migrations, SecretRegistry redaction
-├── tools/               # Capability-gated FS/web tools, WorkspacePathGuard, AsyncNetGuard
+├── tools/               # Capability-gated FS/web tools (disambiguated FileEdit, overwrite-guarded FileWrite), Path/Net guards
 ├── tui/                 # Optional lazy-loaded multi-track Textual TUI (`[tui]`)
 └── utils/               # Cross-platform path safety helpers
 docs/
