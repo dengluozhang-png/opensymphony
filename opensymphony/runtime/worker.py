@@ -358,14 +358,18 @@ async def run_isolated_judge(
     review_prompt: str,
     router: ModelRouter,
     prefix_builder: PrefixBuilder,
+    extra_untrusted_blocks: list[str] | None = None,
     timeout_s: float = 30.0,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Invoke an isolated Judge role (crit/shield) strictly Fail-Closed."""
     sys_msg, sorted_tools, prefix_hash = prefix_builder.build_initial_prefix(judge_role, None)
     wrapped = wrap_untrusted_artifact(artifact_content, label=artifact_label)
+    blocks = [wrapped]
+    if extra_untrusted_blocks:
+        blocks.extend(b for b in extra_untrusted_blocks if isinstance(b, str) and b.strip())
     user_msg = {
         "role": "user",
-        "content": format_user_envelope(review_prompt, untrusted_blocks=[wrapped]),
+        "content": format_user_envelope(review_prompt, untrusted_blocks=blocks),
     }
     try:
         resp = await asyncio.wait_for(

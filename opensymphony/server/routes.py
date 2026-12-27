@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -272,29 +271,9 @@ async def list_pending_approvals(
     session_id: str | None = Query(default=None),
     run_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    rows = await _engine(request).approvals.list_pending(session_id=session_id, run_id=run_id)
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        out.append(
-            {
-                "id": r["id"],
-                "run_id": r["run_id"],
-                "worker_id": r["worker_id"],
-                "tool_name": r["tool_name"],
-                "action_digest": r["action_digest"],
-                "base_file_sha256": r["base_file_sha256"],
-                "risk_level": r["risk_level"],
-                "tainted": bool(r["tainted"]),
-                "taint_chain": json.loads(r["taint_ids_json"]),
-                "diff_preview": r["diff_preview"],
-                "require_shield_approve": bool(r["require_shield_approve"]),
-                "shield_verdict": r["shield_verdict"],
-                "shield_findings": json.loads(r["shield_findings_json"]),
-                "status": r["status"],
-                "created_at": r["created_at"],
-                "expires_at": r["expires_at"],
-            }
-        )
+    out = await _engine(request).list_pending_approvals(
+        session_id=session_id, run_id=run_id
+    )
     return {"approvals": out}
 
 

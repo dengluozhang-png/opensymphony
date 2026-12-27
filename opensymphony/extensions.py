@@ -410,11 +410,62 @@ class MemoryRecallProvider(Protocol):
     ) -> list[MemoryRecallItem]: ...
 
 
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _BIDI_CHARS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
 
 
 def _strip_control_and_bidi(text: str) -> str:
-    return _BIDI_CHARS_RE.sub("", _strip_control_chars(text))
+    no_ansi = _ANSI_CSI_RE.sub("", text)
+    return _BIDI_CHARS_RE.sub("", _strip_control_chars(no_ansi))
+
+
+def sanitize_advisory_recall_item(
+    item: MemoryRecallItem,
+    *,
+    redact_fn: Callable[[str], str] | None = None,
+    max_bytes: int = MAX_ADVISORY_RECALL_BYTES,
+) -> dict[str, Any]:
+    """Normalize and sanitize an advisory recall item for safe JSON/API/UI output."""
+    import math
+
+    def _clean(raw: str, limit_bytes: int) -> str:
+        val = redact_fn(raw) if redact_fn is not None else raw
+        val = _strip_control_and_bidi(val)
+        clipped, was_trunc = _truncate_utf8(val, max(0, limit_bytes))
+        if was_trunc and limit_bytes >= 16:
+            trimmed, _ = _truncate_utf8(val, limit_bytes - 14)
+            return trimmed + "...[truncated]"
+        return clipped
+
+    raw_conf = item.confidence
+    if (
+        isinstance(raw_conf, bool)
+        or not isinstance(raw_conf, (int, float))
+        or not math.isfinite(raw_conf)
+    ):
+        conf = 0.0
+    else:
+        conf = max(0.0, min(1.0, float(raw_conf)))
+
+    kind = (
+        item.kind
+        if item.kind in ("clean_summary", "precedent_ref", "citation")
+        else "citation"
+    )
+    parent_ver: str | None = None
+    if item.parent_version is not None:
+        cleaned_parent = _clean(str(item.parent_version), 64)
+        parent_ver = cleaned_parent if cleaned_parent else None
+
+    return {
+        "memory_id": _clean(str(item.memory_id), 64),
+        "kind": kind,
+        "text": _clean(str(item.text), max_bytes),
+        "confidence": conf,
+        "parent_version": parent_ver,
+        "overruled": bool(item.overruled),
+        "authority": "none",
+    }
 
 
 def format_advisory_recall_block(
@@ -560,8 +611,64 @@ async def safe_recall_advisory(
         return []
 
 
+_RECALL_QUERY_PARAM_KEYS = ("path", "url", "query", "target", "name", "command")
+MAX_ADVISORY_QUERY_BYTES = 256
+
+
+def build_advisory_recall_query(
+    tool_name: str,
+    params_or_preview: Any = None,
+    *,
+    max_bytes: int = MAX_ADVISORY_QUERY_BYTES,
+    redact_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Build a short, redacted, control-char-free search query from a tool call."""
+    import json
+
+    def _scrub(raw: str) -> str:
+        val = redact_fn(raw) if redact_fn is not None else raw
+        return _strip_control_and_bidi(val).strip()
+
+    parts: list[str] = []
+    clean_tool = _scrub(str(tool_name or ""))
+    if clean_tool:
+        parts.append(clean_tool)
+
+    params: dict[str, Any] | None = None
+    if isinstance(params_or_preview, dict):
+        params = params_or_preview
+    elif isinstance(params_or_preview, str) and params_or_preview.strip().startswith("{"):
+        try:
+            parsed = json.loads(params_or_preview)
+            if isinstance(parsed, dict):
+                params = parsed
+        except (ValueError, TypeError):
+            params = None
+
+    if params is not None:
+        added = 0
+        for key in _RECALL_QUERY_PARAM_KEYS:
+            if added >= 3:
+                break
+            val = params.get(key)
+            if isinstance(val, str):
+                cleaned = _scrub(val)
+                if cleaned:
+                    parts.append(cleaned[:96])
+                    added += 1
+
+    raw_query = " ".join(parts).strip()
+    if not raw_query or max_bytes <= 0:
+        return ""
+    if redact_fn is not None:
+        raw_query = redact_fn(raw_query)
+    out, _ = _truncate_utf8(raw_query, max_bytes)
+    return out.strip()
+
+
 __all__ = [
     "ADVISORY_RECALL_TIMEOUT_S",
+    "MAX_ADVISORY_QUERY_BYTES",
     "MAX_ADVISORY_RECALL_BYTES",
     "MAX_ADVISORY_RECALL_ITEMS",
     "MAX_METHOD_CARDS",
@@ -582,9 +689,11 @@ __all__ = [
     "PrecedentBackendError",
     "SoftLintFinding",
     "SoftLintHook",
+    "build_advisory_recall_query",
     "format_advisory_recall_block",
     "resolve_method_cards_context",
     "run_soft_lint_hooks",
     "safe_recall_advisory",
     "safe_store_clean_summary",
+    "sanitize_advisory_recall_item",
 ]

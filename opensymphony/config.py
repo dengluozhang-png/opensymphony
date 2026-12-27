@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import posixpath
 import re
@@ -97,6 +98,7 @@ _SENSITIVE_PROJECT_KEYS = frozenset(
         "workspace",
         "mcp",
         "mcp_servers",
+        "extensions",
     }
 )
 
@@ -459,6 +461,51 @@ class MCPServerConfig(_StrictModel):
         return value
 
 
+class ExtensionsConfig(_StrictModel):
+    """Trusted host configuration for optional ecosystem adapters (agora-governance, hippo).
+
+    Allowed ONLY in the host's trusted ``symphony.yaml`` (rejected in untrusted project configs).
+    """
+
+    agora_precedent_path: str | None = None
+    hippo_memory_path: str | None = None
+    hippo_mode: Literal["sparse"] = "sparse"
+    advisory_recall_top_k: int = Field(default=3, ge=1, le=10)
+    advisory_recall_min_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    advisory_recall_in_shield: bool = True
+    advisory_recall_in_approvals: bool = True
+
+    @field_validator("agora_precedent_path", "hippo_memory_path")
+    @classmethod
+    def _validate_optional_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        s = value.strip()
+        if not s:
+            raise ValueError("Extension storage path must be a non-empty string or null")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+            raise ValueError("Extension storage path must not contain control characters or NUL")
+        return s
+
+    @field_validator("advisory_recall_top_k", mode="before")
+    @classmethod
+    def _reject_bool_top_k(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("advisory_recall_top_k must be an integer, not bool")  # noqa: TRY004
+        return value
+
+    @field_validator("advisory_recall_min_confidence", mode="before")
+    @classmethod
+    def _validate_finite_conf(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                "advisory_recall_min_confidence must be a finite float, not bool"
+            )
+        if isinstance(value, (int, float)) and not math.isfinite(value):
+            raise ValueError("advisory_recall_min_confidence must be finite")
+        return value
+
+
 class SymphonyConfig(_StrictModel):
     state_dir: str = Field(default_factory=lambda: str(default_state_dir()))
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -467,6 +514,7 @@ class SymphonyConfig(_StrictModel):
     roles: dict[str, RoleConfig] = Field(default_factory=dict)
     governance: GovernanceConfig = Field(default_factory=GovernanceConfig)
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+    extensions: ExtensionsConfig = Field(default_factory=ExtensionsConfig)
 
     @field_validator("mcp_servers")
     @classmethod
@@ -644,6 +692,7 @@ def is_root_in_list(candidate: Path, roots: list[Path]) -> bool:
 
 __all__ = [
     "ConfigError",
+    "ExtensionsConfig",
     "GovernanceConfig",
     "MCPServerConfig",
     "MCPToolPolicyConfig",

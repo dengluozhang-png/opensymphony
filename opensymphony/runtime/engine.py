@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
+import secrets
 import sqlite3
+import stat
 import time
 import uuid
 from collections import deque
@@ -16,23 +19,29 @@ from typing import Any
 import httpx
 
 from ..config import (
+    ConfigError,
     SymphonyConfig,
     default_trusted_config_path,
     load_and_merge_project_config,
 )
 from ..extensions import (
+    MAX_ADVISORY_RECALL_BYTES,
     MAX_METHOD_CARDS,
     METHOD_CARD_ID_RE,
     PRECEDENT_MIRROR_TIMEOUT_S,
+    MemoryRecallItem,
     MemoryRecallProvider,
     MethodCardError,
     MethodCardProvider,
     PrecedentBackend,
     SoftLintHook,
+    build_advisory_recall_query,
+    format_advisory_recall_block,
     resolve_method_cards_context,
     run_soft_lint_hooks,
     safe_recall_advisory,
     safe_store_clean_summary,
+    sanitize_advisory_recall_item,
 )
 from ..governance import (
     ApprovalManager,
@@ -92,6 +101,8 @@ class SymphonyEngine:
         self.soft_lint_hooks: list[SoftLintHook] = list(soft_lint_hooks or [])
         self.precedent_backend = precedent_backend
         self.memory_recall_provider = memory_recall_provider
+        self._owned_precedent_backend = False
+        self._owned_memory_provider = False
 
         from ..server.sse import EventBroker
 
@@ -125,6 +136,26 @@ class SymphonyEngine:
         )
 
         forbidden_roots = [self.state_dir, self.config_path.parent.resolve()]
+        self._agora_path: Path | None = None
+        self._hippo_path: Path | None = None
+        if config.extensions.agora_precedent_path:
+            self._agora_path = self._anchor_extension_path(
+                config.extensions.agora_precedent_path
+            )
+            forbidden_roots.append(self._agora_path)
+            forbidden_roots.append(self._agora_path.resolve())
+        if config.extensions.hippo_memory_path:
+            self._hippo_path = self._anchor_extension_path(config.extensions.hippo_memory_path)
+            hippo_res = self._hippo_path.resolve()
+            forbidden_roots.extend(
+                [
+                    self._hippo_path,
+                    hippo_res,
+                    Path(f"{hippo_res}-wal"),
+                    Path(f"{hippo_res}-shm"),
+                    Path(f"{hippo_res}-journal"),
+                ]
+            )
         self.gate = ExecutionGate(
             registry=self.registry,
             storage=self.storage,
@@ -148,15 +179,106 @@ class SymphonyEngine:
         self._run_lock = asyncio.Lock()
         self._started = False
 
+    def _anchor_extension_path(self, raw: str) -> Path:
+        """Resolve relative extension paths deterministically against ``self.state_dir``."""
+        expanded = Path(os.path.expanduser(raw))
+        if not expanded.is_absolute():
+            return self.state_dir / expanded
+        return expanded
+
+    @staticmethod
+    def _validate_extension_file_path(raw_path: Path, label: str) -> Path:
+        # Reject symlinked ancestor directories (ignoring OS-level root links like /var or /tmp).
+        system_root_symlinks = {"/tmp", "/var", "/var/tmp", "/etc"}
+        for ancestor in raw_path.parents:
+            anc_str = str(ancestor)
+            if anc_str in system_root_symlinks or len(ancestor.parts) <= 1:
+                continue
+            if os.path.lexists(ancestor) and ancestor.is_symlink():
+                raise ConfigError(f"Refusing symlinked parent directory for {label}: {raw_path!r}")
+
+        if os.path.lexists(raw_path):
+            try:
+                st = os.lstat(raw_path)
+            except OSError as exc:
+                raise ConfigError(f"Cannot stat {label} ({raw_path!r}): {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ConfigError(f"Refusing symlink for {label}: {raw_path!r}")
+            if stat.S_ISDIR(st.st_mode):
+                raise ConfigError(f"Refusing directory path for {label}: {raw_path!r}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"Refusing non-regular file for {label}: {raw_path!r}")
+
+        resolved = raw_path.resolve()
+        if resolved.parent.exists() and not resolved.parent.is_dir():
+            raise ConfigError(f"Parent of {label} is not a directory: {raw_path!r}")
+        return resolved
+
+    async def _init_configured_adapters(self) -> None:
+        ext_cfg = self.config.extensions
+        if self.precedent_backend is None and self._agora_path is not None:
+            agora_path = self._validate_extension_file_path(
+                self._agora_path, "extensions.agora_precedent_path"
+            )
+            from ..adapters.agora import AgoraPrecedentBackend
+
+            try:
+                backend = AgoraPrecedentBackend(
+                    agora_path, redact_fn=self.storage.redactor.redact_text
+                )
+            except ImportError as exc:
+                raise ConfigError(str(exc)) from exc
+            if backend.load_error is not None:
+                raise ConfigError(
+                    f"Configured Agora precedent chain is corrupted: {backend.load_error}"
+                )
+            self.precedent_backend = backend
+            self._owned_precedent_backend = True
+
+        if self.memory_recall_provider is None and self._hippo_path is not None:
+            hippo_path = self._validate_extension_file_path(
+                self._hippo_path, "extensions.hippo_memory_path"
+            )
+            from ..adapters.hippo import HippoMemoryRecallProvider
+
+            try:
+                self.memory_recall_provider = HippoMemoryRecallProvider(
+                    hippo_path, mode=ext_cfg.hippo_mode
+                )
+            except ImportError as exc:
+                raise ConfigError(str(exc)) from exc
+            self._owned_memory_provider = True
+
+    async def _close_owned_adapters(self) -> None:
+        try:
+            if self._owned_memory_provider and self.memory_recall_provider is not None:
+                close_fn = getattr(self.memory_recall_provider, "close", None)
+                if callable(close_fn):
+                    try:
+                        await close_fn()
+                    except Exception as exc:  # noqa: BLE001 — cleanup must not abort shutdown/rollback
+                        logging.getLogger(__name__).warning(
+                            "Owned memory_recall_provider.close() failed: %s", exc
+                        )
+        finally:
+            if self._owned_memory_provider:
+                self.memory_recall_provider = None
+                self._owned_memory_provider = False
+            if self._owned_precedent_backend:
+                self.precedent_backend = None
+                self._owned_precedent_backend = False
+
     async def start(self) -> None:
         if self._started:
             return
         await self.storage.start()
         try:
             await self.precedents.seed_policy_precedents(self.config.governance.policy_precedents)
+            await self._init_configured_adapters()
             await self.mcp_bridge.start()
         except Exception:
             await self.mcp_bridge.stop()
+            await self._close_owned_adapters()
             await self.storage.stop()
             raise
         self._started = True
@@ -170,6 +292,7 @@ class SymphonyEngine:
             await asyncio.gather(*list(self._active_tasks.values()), return_exceptions=True)
         await self.gate.wait_background_tasks()
         await self.mcp_bridge.stop()
+        await self._close_owned_adapters()
         await self.router.aclose()
         await self.storage.stop()
         self._started = False
@@ -188,6 +311,7 @@ class SymphonyEngine:
             return "block", [{"severity": "high", "message": "approval record missing"}]
         run_id = row["run_id"]
         shield_wid = f"shield_{uuid.uuid4().hex[:8]}"
+        sanitized_params = self.storage.redactor.sanitize_value(params)
         artifact = canonical_json(
             {
                 "approval_id": approval_id,
@@ -196,9 +320,44 @@ class SymphonyEngine:
                 "risk_level": row["risk_level"],
                 "tainted": bool(row["tainted"]),
                 "taint_ids": json.loads(row["taint_ids_json"]),
-                "params": params,
+                "params": sanitized_params,
             }
         )
+        extra_blocks: list[str] = []
+        if (
+            self.memory_recall_provider is not None
+            and self.config.extensions.advisory_recall_in_shield
+        ):
+            query = build_advisory_recall_query(
+                row["tool_name"],
+                sanitized_params,
+                redact_fn=self.storage.redactor.redact_text,
+            )
+            recalled = await safe_recall_advisory(
+                self.memory_recall_provider,
+                query,
+                top_k=self.config.extensions.advisory_recall_top_k,
+                min_confidence=self.config.extensions.advisory_recall_min_confidence,
+                timeout_s=2.0,
+            )
+            if recalled:
+                redacted_items = [
+                    MemoryRecallItem(
+                        memory_id=it.memory_id,
+                        kind=it.kind,
+                        text=self.storage.redactor.redact_text(it.text),
+                        confidence=it.confidence,
+                        parent_version=it.parent_version,
+                        overruled=it.overruled,
+                    )
+                    for it in recalled
+                ]
+                advisory_block = format_advisory_recall_block(
+                    redacted_items, nonce=secrets.token_hex(8)
+                )
+                if advisory_block:
+                    extra_blocks.append(advisory_block)
+
         pb = PrefixBuilder(workspace_header="Role: isolated Shield security reviewer.")
         return await run_isolated_judge(
             judge_role="shield",
@@ -212,6 +371,7 @@ class SymphonyEngine:
             ),
             router=self.router,
             prefix_builder=pb,
+            extra_untrusted_blocks=extra_blocks or None,
         )
 
     def _validate_workspace_root(
@@ -1120,6 +1280,8 @@ class SymphonyEngine:
         *,
         top_k: int = 5,
         min_confidence: float = 0.0,
+        timeout_s: float = 3.0,
+        max_item_bytes: int = MAX_ADVISORY_RECALL_BYTES,
     ) -> list[dict[str, Any]]:
         """Advisory-only cross-session memory lookup (never grants ALLOW or enters gate)."""
         items = await safe_recall_advisory(
@@ -1127,18 +1289,87 @@ class SymphonyEngine:
             query,
             top_k=top_k,
             min_confidence=min_confidence,
+            timeout_s=timeout_s,
         )
         return [
-            {
-                "memory_id": it.memory_id,
-                "kind": it.kind,
-                "text": it.text,
-                "confidence": it.confidence,
-                "parent_version": it.parent_version,
-                "overruled": it.overruled,
-            }
+            sanitize_advisory_recall_item(
+                it,
+                redact_fn=self.storage.redactor.redact_text,
+                max_bytes=max_item_bytes,
+            )
             for it in items
         ]
+
+    async def list_pending_approvals(
+        self,
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return pending approvals with optional fail-soft, bounded advisory memory references."""
+        rows = await self.approvals.list_pending(session_id=session_id, run_id=run_id)
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "run_id": r["run_id"],
+                    "worker_id": r["worker_id"],
+                    "tool_name": r["tool_name"],
+                    "action_digest": r["action_digest"],
+                    "base_file_sha256": r["base_file_sha256"],
+                    "risk_level": r["risk_level"],
+                    "tainted": bool(r["tainted"]),
+                    "taint_chain": json.loads(r["taint_ids_json"]),
+                    "diff_preview": r["diff_preview"],
+                    "require_shield_approve": bool(r["require_shield_approve"]),
+                    "shield_verdict": r["shield_verdict"],
+                    "shield_findings": json.loads(r["shield_findings_json"]),
+                    "status": r["status"],
+                    "created_at": r["created_at"],
+                    "expires_at": r["expires_at"],
+                    "advisory_memory": [],
+                }
+            )
+        if (
+            out
+            and self.memory_recall_provider is not None
+            and self.config.extensions.advisory_recall_in_approvals
+        ):
+            ext_cfg = self.config.extensions
+            capped = out[:20]
+
+            async def _enrich(item: dict[str, Any]) -> None:
+                query = build_advisory_recall_query(
+                    item["tool_name"],
+                    item["diff_preview"],
+                    redact_fn=self.storage.redactor.redact_text,
+                )
+                if not query:
+                    return
+                item["advisory_memory"] = await self.recall_advisory_memory(
+                    query,
+                    top_k=ext_cfg.advisory_recall_top_k,
+                    min_confidence=ext_cfg.advisory_recall_min_confidence,
+                    timeout_s=1.5,
+                    max_item_bytes=1024,
+                )
+
+            await asyncio.gather(*(_enrich(item) for item in capped), return_exceptions=True)
+
+            # Enforce a total 64 KiB cap across all enriched advisory_memory entries per response.
+            total_budget = 65536
+            used = 0
+            for item in capped:
+                kept: list[dict[str, Any]] = []
+                for mem in item["advisory_memory"]:
+                    sz = len(json.dumps(mem, ensure_ascii=False).encode("utf-8"))
+                    if used + sz > total_budget:
+                        break
+                    kept.append(mem)
+                    used += sz
+                item["advisory_memory"] = kept
+        return out
 
     def list_mcp_servers(self) -> list[dict[str, Any]]:
         return self.mcp_bridge.describe_servers()
