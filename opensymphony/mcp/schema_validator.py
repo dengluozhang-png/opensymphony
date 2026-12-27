@@ -11,7 +11,9 @@ from ..models import canonical_json, sha256_text
 
 MAX_MCP_DESCRIPTION_BYTES = 512
 MAX_MCP_SCHEMA_BYTES = 8192
-MAX_MCP_SCHEMA_DEPTH = 6
+# JSON Schema wraps object fields in `properties` and array elements in `items`, so
+# ordinary 2-level array-of-objects schemas (e.g. server-memory create_entities) hit depth 7.
+MAX_MCP_SCHEMA_DEPTH = 10
 MAX_MCP_ARGS_BYTES = 32768
 MAX_MCP_ARGS_DEPTH = 6
 

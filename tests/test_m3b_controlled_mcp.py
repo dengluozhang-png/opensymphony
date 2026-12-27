@@ -39,6 +39,7 @@ from opensymphony.mcp import (
     StdioMCPClient,
     compute_tool_schema_sha256,
     sanitize_mcp_text,
+    sanitize_tool_schema,
     validate_mcp_arguments,
 )
 from opensymphony.mcp.bridge import _flatten_mcp_call_result
@@ -1245,3 +1246,61 @@ async def test_mcp_tainted_p0_in_build_mode_requires_shield_then_human_approval(
             assert "p0_action" in call_log.read_text(encoding="utf-8").splitlines()
         finally:
             await client.aclose()
+
+
+def test_schema_validator_accepts_depth_7_array_of_objects_and_rejects_depth_11():
+    # Mirrors @modelcontextprotocol/server-memory@1.0.0 create_entities (AST depth = 7).
+    create_entities_schema = {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+            "entities": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "entityType": {"type": "string"},
+                        "observations": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name", "entityType", "observations"],
+                },
+            }
+        },
+        "required": ["entities"],
+    }
+    sanitized = sanitize_tool_schema(create_entities_schema)
+    valid = {
+        "entities": [
+            {"name": "OpenSymphony", "entityType": "project", "observations": ["depth-7 ok"]}
+        ]
+    }
+    assert validate_mcp_arguments(valid, sanitized) == valid
+
+    # Fail-closed additionalProperties still rejects unexpected nested keys.
+    with pytest.raises(MCPValidationError, match="Unexpected argument"):
+        validate_mcp_arguments(
+            {
+                "entities": [
+                    {
+                        "name": "x",
+                        "entityType": "t",
+                        "observations": ["o"],
+                        "extra": 1,
+                    }
+                ]
+            },
+            sanitized,
+        )
+
+    # Exact boundary: depth 10 accepted, depth 11 rejected.
+    depth_10: dict[str, Any] = {"type": "string"}  # leaf string at depth +1
+    for _ in range(4):  # +2 per iteration => +8 => depth 9
+        depth_10 = {"type": "object", "properties": {"a": depth_10}}
+    depth_10 = {"type": "object", "items": depth_10}  # +1 => exact depth 10
+    assert sanitize_tool_schema(depth_10)["type"] == "object"
+
+    depth_11 = {"type": "object", "items": depth_10}  # +1 => exact depth 11
+    with pytest.raises(MCPValidationError, match="exceeds max depth \\(10\\)"):
+        sanitize_tool_schema(depth_11)
+
