@@ -723,8 +723,16 @@ class ExecutionGate:
                         taint_ids=latest_taints_for_write,
                         run_id=inv.run_id,
                     )
-            elif manifest.side_effect == "none" and inv.tool_name in ("file_read", "search_corpus", "list_dir"):
-                if inv.tool_name in ("file_read", "search_corpus") and run_state.workspace_trust == "trusted":
+            elif manifest.side_effect == "none" and inv.tool_name in (
+                "file_read",
+                "search_corpus",
+                "list_dir",
+                "git_readonly",
+            ):
+                if (
+                    inv.tool_name in ("file_read", "search_corpus", "git_readonly")
+                    and run_state.workspace_trust == "trusted"
+                ):
                     if not run_state.privileged_data_accessed:
                         priv_updated = True
                     run_state.privileged_data_accessed = True
@@ -739,13 +747,13 @@ class ExecutionGate:
                     )
                     new_taints.update(found)
                 if run_state.workspace_trust == "untrusted" and (
-                    files_checked or inv.tool_name == "list_dir"
+                    files_checked or inv.tool_name in ("list_dir", "git_readonly")
                 ):
                     tid = await self.taint_engine.record_provenance(
                         run_id=inv.run_id,
                         session_id=None,
                         source_type="untrusted_workspace_file",
-                        source_uri=files_checked[0] if files_checked else primary_rel_path,
+                        source_uri=files_checked[0] if files_checked else primary_rel_path or inv.tool_name,
                         producer_worker_id=inv.worker_id,
                         content=canonical_json(result.output),
                     )

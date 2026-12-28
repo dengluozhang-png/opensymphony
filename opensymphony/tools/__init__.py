@@ -9,6 +9,7 @@ from .fs_tools import (
     ListDirTool,
     SearchCorpusTool,
 )
+from .git_tools import GitReadOnlyTool
 from .net_guard import AsyncNetGuard, FetchResult, SSRFBlockedError
 from .path_guard import PathGuardError, WorkspacePathGuard
 from .web_tools import WebFetchTool
@@ -21,6 +22,7 @@ __all__ = [
     "FileEditTool",
     "FileReadTool",
     "FileWriteTool",
+    "GitReadOnlyTool",
     "ListDirTool",
     "PathGuardError",
     "SSRFBlockedError",

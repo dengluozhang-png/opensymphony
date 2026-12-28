@@ -14,6 +14,7 @@ from ..tools.fs_tools import (
     ListDirTool,
     SearchCorpusTool,
 )
+from ..tools.git_tools import GitReadOnlyTool
 from ..tools.web_tools import WebFetchTool
 
 
@@ -88,6 +89,15 @@ BUILTIN_MANIFESTS: tuple[ToolManifest, ...] = (
         max_calls_per_run=40,
     ),
     ToolManifest(
+        name="git_readonly",
+        risk_level="P2",
+        side_effect="none",
+        allowed_zones=frozenset({"privileged", "judge_isolated"}),
+        path_fields=(),
+        timeout_s=15.0,
+        max_calls_per_run=30,
+    ),
+    ToolManifest(
         name="file_write",
         risk_level="P1",
         side_effect="local_write",
@@ -130,6 +140,7 @@ def create_default_registry() -> ToolRegistry:
         "file_read": FileReadTool(),
         "search_corpus": SearchCorpusTool(),
         "list_dir": ListDirTool(),
+        "git_readonly": GitReadOnlyTool(),
         "file_write": FileWriteTool(),
         "file_edit": FileEditTool(),
         "file_delete": FileDeleteTool(),
