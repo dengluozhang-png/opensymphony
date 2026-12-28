@@ -333,6 +333,7 @@ def test_is_workspace_permitted_edge_cases(monkeypatch: pytest.MonkeyPatch, tmp_
     allowed = fake_home / "repo"
     allowed.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     p = Principal(
         id="scoped",
         origin="api_key",
