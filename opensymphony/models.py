@@ -45,6 +45,7 @@ TaintSourceType = Literal[
     "web_fetch", "untrusted_workspace_file", "scout_output", "tainted_artifact", "mcp_output"
 ]
 PrecedentSource = Literal["policy", "human_approved", "auto_observed"]
+PrincipalRole = Literal["viewer", "operator", "admin"]
 
 
 class SecurityError(Exception):
@@ -72,6 +73,9 @@ class Principal:
 
     id: str
     origin: Literal["human", "agent", "local_token", "api_key"] = "local_token"
+    role: PrincipalRole = "admin"
+    key_id: str = ""
+    allowed_workspaces: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

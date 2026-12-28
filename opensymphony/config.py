@@ -17,6 +17,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .models import (
+    PrincipalRole,
     RiskLevel,
     RoleName,
     RunMode,
@@ -32,6 +33,7 @@ _METHOD_CARD_RE = re.compile(r"^[a-z0-9_:/-]{1,64}$")
 _MCP_SERVER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _MCP_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_AUTH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _FORBIDDEN_MCP_ENV_KEYS = frozenset(
     {
@@ -86,6 +88,7 @@ _SENSITIVE_PROJECT_KEYS = frozenset(
     {
         "state_dir",
         "server",
+        "auth_keys",
         "providers",
         "roles",
         "governance",
@@ -169,6 +172,63 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class AuthKeyConfig(_StrictModel):
+    """Trusted multi-principal API key definition (token value read from env var only)."""
+
+    id: str
+    principal_id: str
+    role: PrincipalRole
+    token_env: str
+    expires_at: float | None = None
+    allowed_workspaces: list[str] = Field(default_factory=list)
+    disabled: bool = False
+
+    @field_validator("id", "principal_id")
+    @classmethod
+    def _validate_identifier(cls, value: str) -> str:
+        s = value.strip()
+        if not _AUTH_ID_RE.match(s):
+            raise ValueError(
+                f"Invalid auth identifier {value!r} (expected alphanumeric, '.', '_', '-'; max 64)"
+            )
+        return s
+
+    @field_validator("token_env")
+    @classmethod
+    def _validate_token_env(cls, value: str) -> str:
+        s = value.strip()
+        if not _ENV_VAR_NAME_RE.match(s):
+            raise ValueError(f"Invalid token_env variable name: {value!r}")
+        if _is_forbidden_mcp_env_key(s):
+            raise ValueError(f"Forbidden environment variable name for token_env: {s!r}")
+        return s
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def _validate_expires_at(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("expires_at must be a finite numeric UNIX timestamp")  # noqa: TRY004
+        fv = float(value)
+        if not math.isfinite(fv) or fv <= 0:
+            raise ValueError("expires_at must be a positive finite UNIX timestamp")
+        return fv
+
+    @field_validator("allowed_workspaces")
+    @classmethod
+    def _validate_allowed_workspaces(cls, value: list[str]) -> list[str]:
+        if len(value) > 32:
+            raise ValueError("At most 32 allowed_workspaces per auth key")
+        cleaned: list[str] = []
+        for entry in value:
+            s = entry.strip()
+            if not s or "\x00" in s:
+                raise ValueError(f"Invalid workspace path in auth_key: {entry!r}")
+            cleaned.append(s)
+        return cleaned
+
+
 class ServerConfig(_StrictModel):
     host: str = "127.0.0.1"
     port: int = Field(default=18792, ge=0, le=65535)
@@ -177,6 +237,23 @@ class ServerConfig(_StrictModel):
     max_concurrent_runs: int = Field(default=16, ge=1)
     max_sse_subscribers_per_run: int = Field(default=16, ge=1)
     run_rate_limit_per_minute: int = Field(default=30, ge=1)
+    auth_keys: list[AuthKeyConfig] = Field(default_factory=list)
+
+    @field_validator("auth_keys")
+    @classmethod
+    def _validate_auth_keys(cls, value: list[AuthKeyConfig]) -> list[AuthKeyConfig]:
+        if len(value) > 64:
+            raise ValueError("At most 64 auth_keys may be configured")
+        seen_ids: set[str] = set()
+        seen_envs: set[str] = set()
+        for entry in value:
+            if entry.id in seen_ids:
+                raise ValueError(f"Duplicate auth_key id: {entry.id!r}")
+            if entry.token_env in seen_envs:
+                raise ValueError(f"Duplicate auth_key token_env: {entry.token_env!r}")
+            seen_ids.add(entry.id)
+            seen_envs.add(entry.token_env)
+        return value
 
 
 class WorkspaceConfig(_StrictModel):

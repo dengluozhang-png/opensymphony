@@ -577,7 +577,9 @@ class ApprovalManager:
                 params.append(session_id)
             where = " AND ".join(clauses)
             rows = conn.execute(
-                f"SELECT a.* FROM approvals a JOIN runs r ON r.id = a.run_id "
+                f"SELECT a.*, s.workspace_root FROM approvals a "
+                f"JOIN runs r ON r.id = a.run_id "
+                f"JOIN sessions s ON s.id = r.session_id "
                 f"WHERE {where} ORDER BY a.created_at ASC",
                 params,
             ).fetchall()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import ipaddress
 import os
 import secrets
@@ -18,9 +17,16 @@ from fastapi.responses import JSONResponse
 from ..config import ServerConfig
 from ..models import Principal, SecurityError
 from ..runtime.engine import SymphonyEngine
+from .auth import (
+    MIN_API_KEY_LENGTH,
+    ResolvedAuthKey,
+    load_auth_keys,
+    match_auth_key,
+    principal_from_key,
+    validate_resolved_auth_keys,
+)
 from .routes import router
 
-MIN_API_KEY_LENGTH = 32
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 
@@ -150,25 +156,58 @@ def create_app(
     engine: SymphonyEngine,
     *,
     auth_token: str | None = None,
+    auth_keys: list[ResolvedAuthKey] | None = None,
     principal_origin: str = "local_token",
     persist_token: bool = False,
     allowed_hosts: list[str] | None = None,
 ) -> FastAPI:
     """Create the hardened FastAPI app wrapping ``SymphonyEngine``."""
+    if auth_token is not None and auth_keys is not None:
+        raise SecurityError("Specify either auth_token or auth_keys, not both")
+
     server_cfg = engine.config.server
-    if auth_token is None:
+    active_keys: list[ResolvedAuthKey]
+    token_path: Path | None = None
+
+    host_roots = engine.config.workspace.resolved_allowed_roots()
+    if auth_keys is not None:
+        active_keys = validate_resolved_auth_keys(auth_keys, host_roots)
+        is_loopback = _is_host_all_loopback(server_cfg.host, server_cfg.port)
+    elif auth_token is not None:
+        if len(auth_token) < MIN_API_KEY_LENGTH:
+            raise SecurityError(f"auth_token must be at least {MIN_API_KEY_LENGTH} characters")
+        active_keys = [
+            ResolvedAuthKey(
+                key_id="default",
+                principal_id="human_api" if principal_origin == "api_key" else "human_local",
+                role="admin",
+                origin=principal_origin,  # type: ignore[arg-type]
+                token=auth_token,
+            )
+        ]
+        is_loopback = _is_host_all_loopback(server_cfg.host, server_cfg.port)
+    elif server_cfg.auth_keys:
+        is_loopback = _is_host_all_loopback(server_cfg.host, server_cfg.port)
+        env_sym_key = os.environ.get("SYMPHONY_API_KEY", "")
+        if env_sym_key:
+            engine.storage.redactor.register(env_sym_key)
+        active_keys = load_auth_keys(server_cfg, host_roots)
+    else:
         token, origin, token_path, is_loopback = resolve_bind_and_auth(
             server_cfg, engine.state_dir, persist_token=persist_token
         )
-    else:
-        if len(auth_token) < MIN_API_KEY_LENGTH:
-            raise SecurityError(f"auth_token must be at least {MIN_API_KEY_LENGTH} characters")
-        token = auth_token
-        origin = principal_origin
-        token_path = None
-        is_loopback = _is_host_all_loopback(server_cfg.host, server_cfg.port)
+        active_keys = [
+            ResolvedAuthKey(
+                key_id="default",
+                principal_id="human_api" if origin == "api_key" else "human_local",
+                role="admin",
+                origin=origin,  # type: ignore[arg-type]
+                token=token,
+            )
+        ]
 
-    engine.storage.redactor.register(token)
+    for k in active_keys:
+        engine.storage.redactor.register(k.token)
     eff_allowed = _build_allowed_hosts(server_cfg, is_loopback)
     if allowed_hosts:
         eff_allowed = eff_allowed | frozenset(h.strip().lower() for h in allowed_hosts)
@@ -214,14 +253,12 @@ def create_app(
             if not auth_header.startswith("Bearer "):
                 return JSONResponse(status_code=401, content={"detail": "Missing Bearer token"})
             presented = auth_header[7:].strip()
-            if not hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8")):
-                return JSONResponse(status_code=401, content={"detail": "Invalid Bearer token"})
-            request.state.principal = Principal(
-                id="human_api" if origin == "api_key" else "human_local",
-                origin=origin,  # type: ignore[arg-type]
-            )
+            matched_key, auth_err = match_auth_key(presented, active_keys)
+            if matched_key is None:
+                return JSONResponse(status_code=401, content={"detail": auth_err})
+            request.state.principal = principal_from_key(matched_key)
         else:
-            request.state.principal = Principal(id="health", origin="local_token")
+            request.state.principal = Principal(id="health", origin="local_token", role="viewer")
 
         # 5. Enforce streaming body size cap (handles chunked bodies) & JSON Content-Type.
         if request.method in ("POST", "PATCH", "PUT"):

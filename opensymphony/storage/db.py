@@ -102,6 +102,7 @@ class StorageEngine:
         try:
             conn.executescript(schema_sql)
             self._migrate_taint_provenance_if_needed(conn)
+            self._migrate_tool_calls_if_needed(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
                 ("schema_version", _SCHEMA_VERSION),
@@ -159,6 +160,19 @@ class StorageEngine:
             raise
         finally:
             conn.execute("PRAGMA foreign_keys=ON;")
+
+    @staticmethod
+    def _migrate_tool_calls_if_needed(conn: sqlite3.Connection) -> None:
+        """Add principal_id column to pre-Phase-2 tool_calls tables losslessly."""
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(tool_calls)").fetchall()
+        }
+        if not cols or "principal_id" in cols:
+            return
+        conn.execute(
+            "ALTER TABLE tool_calls ADD COLUMN principal_id TEXT NOT NULL DEFAULT ''"
+        )
 
     def _get_read_conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)

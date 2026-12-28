@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     worker_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     trust_zone TEXT NOT NULL,
     tool_name TEXT NOT NULL,

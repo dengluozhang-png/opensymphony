@@ -442,15 +442,48 @@ class SymphonyEngine:
         )
         return await self.get_session(sid)
 
-    async def list_sessions(self, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    async def list_sessions(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        allowed_workspaces: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
         lim = min(max(1, limit), 200)
         off = max(0, offset)
-        rows = await self.storage.read(
-            lambda c: c.execute(
-                "SELECT * FROM sessions ORDER BY created_at DESC LIMIT ? OFFSET ?", (lim, off)
-            ).fetchall()
-        )
-        return [self._serialize_session(r) for r in rows]
+        if not allowed_workspaces:
+            rows = await self.storage.read(
+                lambda c: c.execute(
+                    "SELECT * FROM sessions ORDER BY created_at DESC LIMIT ? OFFSET ?", (lim, off)
+                ).fetchall()
+            )
+            return [self._serialize_session(r) for r in rows]
+        allowed_paths = [Path(w).resolve() for w in allowed_workspaces]
+        matched: list[dict[str, Any]] = []
+        batch_size = 200
+        batch_offset = 0
+        target_count = off + lim
+        while len(matched) < target_count:
+            batch = await self.storage.read(
+                lambda c, bs=batch_size, bo=batch_offset: c.execute(
+                    "SELECT * FROM sessions ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+                    (bs, bo),
+                ).fetchall()
+            )
+            if not batch:
+                break
+            for r in batch:
+                raw_ws = str(r["workspace_root"] or "")
+                try:
+                    resolved = Path(raw_ws).resolve()
+                except (OSError, ValueError):
+                    continue
+                if any(is_within(resolved, ap) for ap in allowed_paths):
+                    matched.append(self._serialize_session(r))
+            if len(batch) < batch_size:
+                break
+            batch_offset += batch_size
+        return matched[off : off + lim]
 
     async def get_session(self, session_id: str) -> dict[str, Any]:
         row = await self.storage.read(
@@ -1238,19 +1271,53 @@ class SymphonyEngine:
         include_expired: bool = False,
         limit: int = 100,
         offset: int = 0,
+        allowed_workspaces: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         ws_filter: str | None = None
         if workspace_root is not None:
             resolved_ws, _ = self._validate_workspace_root(workspace_root, None)
             ws_filter = str(resolved_ws)
-        items = await self.precedents.list_precedents(
-            workspace_root=ws_filter,
-            source=source,
-            include_expired=include_expired,
-            limit=limit,
-            offset=offset,
-        )
-        return [r.to_dict() for r in items]
+        if not allowed_workspaces:
+            items = await self.precedents.list_precedents(
+                workspace_root=ws_filter,
+                source=source,
+                include_expired=include_expired,
+                limit=limit,
+                offset=offset,
+            )
+            return [r.to_dict() for r in items]
+        allowed_paths = [Path(w).resolve() for w in allowed_workspaces]
+        off = max(0, offset)
+        lim = min(max(1, limit), 500)
+        target_count = off + lim
+        batch_size = 200
+        batch_offset = 0
+        filtered: list[dict[str, Any]] = []
+        while len(filtered) < target_count:
+            batch = await self.precedents.list_precedents(
+                workspace_root=ws_filter,
+                source=source,
+                include_expired=include_expired,
+                limit=batch_size,
+                offset=batch_offset,
+            )
+            if not batch:
+                break
+            for r in batch:
+                # Global policy precedents (workspace_root='*') apply to all workspaces and stay visible.
+                if r.workspace_root == "*":
+                    filtered.append(r.to_dict())
+                    continue
+                try:
+                    resolved = Path(r.workspace_root).resolve()
+                except (OSError, ValueError):
+                    continue
+                if any(is_within(resolved, ap) for ap in allowed_paths):
+                    filtered.append(r.to_dict())
+            if len(batch) < batch_size:
+                break
+            batch_offset += batch_size
+        return filtered[off : off + lim]
 
     async def revoke_precedent(
         self, precedent_id: str, *, principal: Principal | None = None
@@ -1300,21 +1367,66 @@ class SymphonyEngine:
             for it in items
         ]
 
+    async def get_run_workspace_root(self, run_id: str) -> str:
+        row = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT s.workspace_root FROM runs r "
+                "JOIN sessions s ON s.id = r.session_id WHERE r.id=?",
+                (run_id,),
+            ).fetchone()
+        )
+        if row is None:
+            raise EngineError(f"Run {run_id!r} not found", 404)
+        return str(row["workspace_root"])
+
+    async def get_approval_workspace_root(self, approval_id: str) -> str | None:
+        row = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT s.workspace_root FROM approvals a "
+                "JOIN runs r ON r.id = a.run_id "
+                "JOIN sessions s ON s.id = r.session_id WHERE a.id=?",
+                (approval_id,),
+            ).fetchone()
+        )
+        return str(row["workspace_root"]) if row is not None else None
+
+    async def get_precedent_workspace_root(self, precedent_id: str) -> str | None:
+        row = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT workspace_root FROM precedents WHERE id=?",
+                (precedent_id,),
+            ).fetchone()
+        )
+        return str(row["workspace_root"]) if row is not None else None
+
     async def list_pending_approvals(
         self,
         *,
         session_id: str | None = None,
         run_id: str | None = None,
+        allowed_workspaces: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         """Return pending approvals with optional fail-soft, bounded advisory memory references."""
         rows = await self.approvals.list_pending(session_id=session_id, run_id=run_id)
+        allowed_paths = [Path(w).resolve() for w in allowed_workspaces] if allowed_workspaces else []
         out: list[dict[str, Any]] = []
         for r in rows:
+            ws_root = str(r.get("workspace_root") or "")
+            if allowed_paths:
+                if not ws_root:
+                    continue
+                try:
+                    target = Path(ws_root).resolve()
+                except (OSError, ValueError):
+                    continue
+                if not any(is_within(target, ap) for ap in allowed_paths):
+                    continue
             out.append(
                 {
                     "id": r["id"],
                     "run_id": r["run_id"],
                     "worker_id": r["worker_id"],
+                    "workspace_root": ws_root,
                     "tool_name": r["tool_name"],
                     "action_digest": r["action_digest"],
                     "base_file_sha256": r["base_file_sha256"],
@@ -1331,8 +1443,10 @@ class SymphonyEngine:
                     "advisory_memory": [],
                 }
             )
+        # Skip global unscoped Hippo recall for workspace-scoped principals to prevent cross-workspace leaks.
         if (
             out
+            and not allowed_workspaces
             and self.memory_recall_provider is not None
             and self.config.extensions.advisory_recall_in_approvals
         ):
