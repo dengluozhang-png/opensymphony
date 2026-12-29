@@ -16,64 +16,64 @@
 
 ---
 
-## Phase 0 · v0.4.0 Release Convergence *(Active)*
+## Phase 0 · v0.4.0 Release Convergence *(Converged)*
 
 **Goal**: Close all doc/code drift, verify cross-platform CI (Linux/Windows), and ship a clean v0.4.0 baseline before adding new surface area.
 
 - [x] Rewrite `README.md` to match v0.4 architecture, CLI, `/v1` API, and honest security boundaries (with `examples/legacy_v02/` pointer).
 - [x] Clear M3a/M3b dual-audit non-blocking polish items (`cli.py` fail-closed `localhost` check, `_normalize_ws_root` consistency, `soft_lint` `rule_id` redaction, DAG `method_cards` & `build` P0/`SHIELD_THEN_ASK` E2E tests).
-- [x] Push `m3-ecosystem` and verify 5/5 GitHub Actions matrix (Linux/Windows + wheel smoke test, latest green run `51941857883` on `32fafd3`).
-- [x] Retarget upstream PR #10 to `v0.4-next` incubation branch (`1a97e50`, upstream CI run `51910875844` 5/5 green) and sync M1+M2 docs/audit summary.
-- [ ] Merge upstream PR #10 into `v0.4-next`, then open M3 PR (`m3-ecosystem`) when ready.
+- [x] Push `m3-ecosystem` and verify 5/5 GitHub Actions matrix (Linux/Windows + wheel smoke test, latest green run `52445462043` on `b9bd289`).
+- [x] Merge upstream PR #10 into `v0.4-next` (`MERGED`).
+- [ ] Open M3 + Phase 2 PR (`m3-ecosystem` → `v0.4-next`) and follow up upstream `agora-governance#2` / `hippo#9` merges.
 
 **Exit Gate**: 5/5 cross-platform CI green; clean quickstart from `README.md` in <5 minutes; zero doc/code drift.
 
 ---
 
-## Phase 1 · v0.4.5 Real-World Ecosystem Validation & Lightweight Command Allowlist
+## Phase 1 · v0.4.5 Real-World Ecosystem Validation & Read-Only Git Tool *(Completed)*
 
-**Goal**: Measure against real LLMs and real third-party MCP servers, and introduce a tightly scoped read-only / allowlisted command runner.
+**Goal**: Measure against real LLMs and real third-party MCP servers, and introduce a strictly isolated read-only Git query tool.
 
-1. **Live Staging Harness (`-m network`)**:
-   - Benchmark real LLM providers (OpenAI / DeepSeek / Anthropic / local OpenAI-compat) and ≥3 real third-party `stdio` MCP servers.
-   - Measure KV-cache `prefix_hash` hit rate, token/cost telemetry, and `schema_validator` compatibility rate (add `anyOf`/`oneOf`/`pattern` or configurable strictness only where evidence demands it).
-2. **Lightweight Allowlisted Command Tool (`command_exec_readonly` / allowlisted runner)**:
-   - Explicit `argv` allowlist only (e.g. `git status`, `git diff`, `pytest`, `ruff check`) — **never `shell=True`**, no arbitrary binary invocation.
-   - Reuses scrubbed env, bounded stdout/stderr pipes, strict timeout + process-group kill, workspace-bound `cwd`, and `ExecutionGate` + taint tracking.
-3. **Precedent & Audit Refinements**:
-   - Evaluate enabling clean-P1 `human_approved ALLOW` fast-path in `ExecutionGate` (gated by Shield red-team verification; `P0`, `TAINTED`, and `external_net` remain permanently unwaivable).
-   - Distinguish tool business errors (`isError=true`) from policy denials (`decision='deny'`) in `tool_calls` audit metrics.
+1. **Live Staging Harness**:
+   - [x] Probed 3 official `stdio` MCP servers (`server-filesystem`, `server-memory`, `server-everything`; 36 tools) and raised `MAX_MCP_SCHEMA_DEPTH` from `6` → `10` (`6285470`).
+   - [x] Executed live `deepseek-chat` E2E smoke test across `git_readonly` + `hippo` + `agora` + dual-control `_shield_review()`, fixing Judge findings object schema in `defaults.yaml` (`b3c783f`).
+   - [ ] Cross-family live ablation (`worker` vs distinct provider `shield`) per [ablation-design.md](ablation-design.md).
+2. **Strictly Isolated Read-Only Git Tool (`git_readonly`)**:
+   - [x] Implemented `git_readonly` (`status`, `diff`, `log` only; fixed `argv`, no shell, `.git/config` pre-scan blocking custom filter/`include*`/`core.worktree` RCE, `commondir`/`alternates`/symlink guards, `-z` path redaction, fast truncation kill; physically separated from `pytest`/`ruff`) (`40a0ca9`).
+3. **Optional Ecosystem Adapters (`[agora]`, `[hippo]`, `[ecosystem]`)**:
+   - [x] Added lazy optional adapters, trusted `ExtensionsConfig`, fail-soft `advisory_memory` (`authority="none"`) in `_shield_review()` and `GET /v1/approvals/pending` (`92b1d9a`).
 
-**Exit Gate**: ≥90% compatibility across tested real MCP servers with zero security invariant regressions; allowlisted command runner passes Shield + Crit dual audit.
+**Exit Gate**: ≥90% compatibility across tested real MCP servers with zero security invariant regressions; `git_readonly` passes Shield + Crit dual audit and 5/5 CI.
 
 ---
 
-## Phase 2 · v0.5 Multi-Principal RBAC & Remote MCP (Team Governance Core)
+## Phase 2 · v0.5 Multi-Principal RBAC & Remote MCP *(Completed)*
 
 **Goal**: Make OpenSymphony production-ready as a shared team / multi-agent backend governance kernel.
 
-1. **Multi-Principal RBAC & Scoped Credentials**:
-   - Distinct principal roles: `viewer` (read-only status/telemetry/events), `operator` (sessions, runs, approvals), and `admin` (precedent creation/revocation, MCP/config governance).
-   - Per-key scopes, expiry/rotation support, and immutable principal attribution across `approvals`, `tool_calls`, and `precedent_audit_log`.
-2. **M3b-2 — Controlled Remote MCP (Streamable HTTP / SSE)**:
-   - Built on [`AsyncNetGuard`](../opensymphony/tools/net_guard.py) with SSRF IP pinning, explicit origin/host allowlists, TLS enforcement, and per-server isolated bearer/OAuth credentials registered in `SecretRegistry`.
-   - Same anti-Tool-Poisoning, anti-Rug-Pull (`schema_sha256`), `mcp_output` taint, circuit breaker, and no-auto-retry guarantees as `stdio`.
-3. **Live Reauthorization & Multi-Worker Concurrency Hardening**:
-   - Enforce `ALLOW → ASK` downgrade detection in `ExecutionGate._check_live_reauthorization` for future shared-state concurrent workers.
+1. **Multi-Principal RBAC & Scoped Credentials (Phase 2A)**:
+   - [x] Distinct principal roles (`viewer`, `operator`, `admin`), env-backed `server.auth_keys` with expiry/disable/workspace scoping, uniform `404` on cross-workspace opaque IDs, `GET /v1/auth/whoami`, and immutable `principal_id` attribution across `approvals`, `tool_calls` (with lossless migration), and `precedent_audit_log` (`957980c`, `9de7368`).
+2. **Live Reauthorization & Multi-Worker Concurrency Hardening (Phase 2B)**:
+   - [x] Enforced `ALLOW → ASK` downgrade detection, revoked `scoped_approved` checks, post-approval late-taint blocking, and live `DENY` precedent rechecks in `ExecutionGate._check_live_reauthorization` (`957980c`).
+3. **M3b-2 — Controlled Remote MCP (`streamable_http` / SSE) (Phase 2C)**:
+   - [x] Built `RemoteMCPClient` on [`AsyncNetGuard`](../opensymphony/tools/net_guard.py) with strict HTTPS/443, DNS/IP pinning, explicit `allowed_origins`, cross-origin header allowlist, origin-locked `Mcp-Session-Id`, bounded JSON/SSE decompression, anti-rug-pull `schema_sha256`, `mcp_output` taint, circuit breaker, and zero auto-retry (`b9bd289`).
 
-**Exit Gate**: Cross-role privilege escalation tests 100% blocked; SSRF/rebinding/token-leak PoCs against remote MCP 100% blocked; Shield + Crit dual audit approved.
+**Exit Gate**: Cross-role privilege escalation tests 100% blocked; SSRF/rebinding/token-leak PoCs against remote MCP 100% blocked; Shield + Crit dual audit approved; 5/5 CI green.
 
 ---
 
-## Phase 3 · v0.6–v1.0 Clean Memory, Declarative Soul Packs & Optional OS Sandbox
+## Phase 3 · v0.6–v1.0 Clean Memory, Declarative Soul Packs, Ablation Suite & Optional OS Sandbox *(Next)*
 
-**Goal**: Re-unify v0.2's "Soul + Memory" vision safely on top of the v0.4 governance kernel, and offer optional kernel-level isolation.
+**Goal**: Re-unify v0.2's "Soul + Memory" vision safely on top of the v0.5 governance kernel, quantify every defense via two-track ablation, and offer optional kernel-level isolation.
 
-1. **Clean-Only Cross-Session Memory**:
-   - Long-term memory writes allowed **exclusively** through audited, taint-free summaries (`handoff_clean`), preventing persistent cross-session prompt injection.
-2. **Declarative Soul / Role Packs**:
+1. **P1 Production Hardening**:
+   - Cross-process file lock for `agora-governance` `PrecedentStore` and `WAL` + `busy_timeout` for `hippo`.
+   - Per-`workspace_root` isolation in `MemoryRecallProvider` to unlock safe multi-workspace RBAC advisory recall.
+2. **Clean-Only Cross-Session Memory & TUI Governance Views**:
+   - Long-term memory writes exclusively through audited `handoff_clean` summaries; surface `advisory_memory` (`authority: none`) and `precedents` CRUD in `tui/app.py`.
+3. **Declarative Soul / Role Packs**:
    - Versioned YAML role/behavior packs unified with CardForge `method_cards` — rich persona & reasoning frameworks that can never weaken `ExecutionGate`, `trust_zone`, or `HONEST_SECURITY_BOUNDARIES`.
-3. **Optional `SandboxBackend` (OS / Container Isolation)**:
+4. **Optional `SandboxBackend` (OS / Container Isolation)**:
    - Pluggable Docker / Bubblewrap (Linux) / Seatbelt (macOS) / Windows Job Object runners for deployments that need kernel-level isolation around untrusted MCP binaries or broader command execution.
-4. **Automated Red-Team Eval Suite**:
-   - Continuous CI benchmark measuring prompt-injection resistance, exfiltration blocking (Lethal Trifecta), and governance latency before declaring `/v1` stability for `v1.0.0`.
+5. **Two-Track Ablation & Automated Red-Team Eval Suite**:
+   - See [ablation-design.md](ablation-design.md): Track 1 deterministic guardrail matrix + latency benchmark (`evals/ablation_track1.py`) and Track 2 stochastic LLM behavioral ablation ($2^3$ factorial, $2 \times 2$ cross-family judge matrix, hard benign FPR, KV-cache telemetry) before declaring `/v1` stability for `v1.0.0`.

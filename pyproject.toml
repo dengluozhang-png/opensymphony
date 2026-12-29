@@ -58,13 +58,14 @@ symphony = "opensymphony.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["opensymphony*"]
-exclude = ["examples*", "tests*"]
+exclude = ["examples*", "tests*", "evals*"]
 
 [tool.setuptools.package-data]
 opensymphony = ["storage/*.sql", "roles/*.yaml", "tui/*.tcss"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
