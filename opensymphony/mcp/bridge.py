@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
+
+import httpx
 
 from ..config import MCPServerConfig, MCPToolPolicyConfig
 from ..governance.manifest import ToolManifest, ToolRegistry
 from ..storage.redaction import SecretRegistry
 from ..tools.base import BaseTool, ToolExecContext, ToolResult
+from .http_client import RemoteMCPClient
 from .schema_validator import (
     MAX_MCP_DESCRIPTION_BYTES,
     MCPValidationError,
@@ -24,9 +27,27 @@ from .schema_validator import (
 from .stdio_client import (
     MCPCircuitOpenError,
     MCPError,
+    MCPServerState,
     MCPTimeoutError,
     StdioMCPClient,
 )
+
+
+class _MCPClientProtocol(Protocol):
+    @property
+    def state(self) -> MCPServerState: ...
+    @property
+    def degraded(self) -> bool: ...
+    @property
+    def last_error(self) -> str: ...
+    @property
+    def list_changed_ignored(self) -> int: ...
+    def set_expected_tool_hashes(self, hashes: dict[str, str]) -> None: ...
+    async def start(self) -> list[dict[str, Any]]: ...
+    async def call_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, timeout_s: float
+    ) -> dict[str, Any]: ...
+    async def stop(self) -> None: ...
 
 MAX_MCP_CONTENT_BLOCKS = 256
 _OUTER_GATE_TIMEOUT_HEADROOM_S = 1.5
@@ -137,7 +158,7 @@ class MCPToolAdapter(BaseTool):
     def __init__(
         self,
         frozen: FrozenMCPTool,
-        client: StdioMCPClient,
+        client: _MCPClientProtocol,
         *,
         timeout_s: float,
         redact_fn: Callable[[str], str] | None = None,
@@ -210,13 +231,13 @@ class MCPToolAdapter(BaseTool):
 class _ManagedServer:
     server_id: str
     config: MCPServerConfig
-    client: StdioMCPClient
+    client: _MCPClientProtocol
     frozen_tools: list[FrozenMCPTool] = field(default_factory=list)
     rejected_tools: dict[str, str] = field(default_factory=dict)
 
 
 class MCPBridgeManager:
-    """Manages configured stdio MCP servers and statically registers frozen tools at startup."""
+    """Manages configured stdio and streamable_http MCP servers and statically registers frozen tools."""
 
     def __init__(
         self,
@@ -224,14 +245,22 @@ class MCPBridgeManager:
         *,
         registry: ToolRegistry,
         redactor: SecretRegistry,
+        resolver: Callable[[str, int], Awaitable[list[str]]] | None = None,
+        transport_factory: Callable[[str], httpx.AsyncBaseTransport] | None = None,
     ) -> None:
         self._servers_cfg = dict(servers_cfg)
         self._registry = registry
         self._redactor = redactor
+        self._resolver = resolver
+        self._transport_factory = transport_factory
         self._managed: dict[str, _ManagedServer] = {}
         self._registered_tool_names: list[str] = []
 
     def _register_mcp_secrets(self, cfg: MCPServerConfig) -> None:
+        if cfg.auth_token_env:
+            token = os.environ.get(cfg.auth_token_env)
+            if token:
+                self._redactor.register(token)
         explicit = set(cfg.secret_env_keys)
 
         def _is_secret_key(k: str) -> bool:
@@ -240,6 +269,9 @@ class MCPBridgeManager:
             u = k.upper()
             return any(tok in u for tok in _SENSITIVE_ENV_SUBSTRINGS)
 
+        for key, val in cfg.headers_static.items():
+            if _is_secret_key(key) and val:
+                self._redactor.register(val)
         for key in cfg.env_passthrough:
             if _is_secret_key(key):
                 val = os.environ.get(key)
@@ -253,11 +285,22 @@ class MCPBridgeManager:
         """Start all configured MCP servers, freeze allowlisted tools, and register into ToolRegistry."""
         for server_id, scfg in self._servers_cfg.items():
             self._register_mcp_secrets(scfg)
-            client = StdioMCPClient(
-                server_id,
-                scfg,
-                redact_fn=self._redactor.redact_text,
-            )
+            client: _MCPClientProtocol
+            if scfg.transport == "streamable_http":
+                client = RemoteMCPClient(
+                    server_id,
+                    scfg,
+                    redact_fn=self._redactor.redact_text,
+                    register_secret_fn=self._redactor.register,
+                    resolver=self._resolver,
+                    transport_factory=self._transport_factory,
+                )
+            else:
+                client = StdioMCPClient(
+                    server_id,
+                    scfg,
+                    redact_fn=self._redactor.redact_text,
+                )
             managed = _ManagedServer(server_id=server_id, config=scfg, client=client)
             self._managed[server_id] = managed
             try:
@@ -393,31 +436,32 @@ class MCPBridgeManager:
         """Read-only detailed view for GET /v1/mcp/servers (never exposes env or raw args)."""
         items: list[dict[str, Any]] = []
         for sid, managed in sorted(self._managed.items()):
-            items.append(
-                {
-                    "server_id": sid,
-                    "transport": managed.config.transport,
-                    "status": managed.client.state,
-                    "degraded": managed.client.degraded,
-                    "required": managed.config.required,
-                    "last_error": managed.client.last_error,
-                    "list_changed_ignored": managed.client.list_changed_ignored,
-                    "registered_tools": [
-                        {
-                            "registered_name": t.registered_name,
-                            "remote_name": t.remote_name,
-                            "description": t.description,
-                            "risk_level": t.policy.risk_level,
-                            "side_effect": t.policy.side_effect,
-                            "produces_taint": t.policy.produces_taint,
-                            "allowed_zones": list(t.policy.allowed_zones),
-                            "schema_sha256": t.schema_sha256,
-                        }
-                        for t in managed.frozen_tools
-                    ],
-                    "rejected_tools": dict(sorted(managed.rejected_tools.items())),
-                }
-            )
+            entry: dict[str, Any] = {
+                "server_id": sid,
+                "transport": managed.config.transport,
+                "status": managed.client.state,
+                "degraded": managed.client.degraded,
+                "required": managed.config.required,
+                "last_error": managed.client.last_error,
+                "list_changed_ignored": managed.client.list_changed_ignored,
+                "registered_tools": [
+                    {
+                        "registered_name": t.registered_name,
+                        "remote_name": t.remote_name,
+                        "description": t.description,
+                        "risk_level": t.policy.risk_level,
+                        "side_effect": t.policy.side_effect,
+                        "produces_taint": t.policy.produces_taint,
+                        "allowed_zones": list(t.policy.allowed_zones),
+                        "schema_sha256": t.schema_sha256,
+                    }
+                    for t in managed.frozen_tools
+                ],
+                "rejected_tools": dict(sorted(managed.rejected_tools.items())),
+            }
+            if isinstance(managed.client, RemoteMCPClient):
+                entry["endpoint_origin"] = managed.client.endpoint_origin
+            items.append(entry)
         return items
 
 

@@ -465,15 +465,91 @@ class MCPToolPolicyConfig(_StrictModel):
         return self
 
 
-class MCPServerConfig(_StrictModel):
-    """Controlled stdio MCP server definition (allowed ONLY in trusted host config)."""
+_FORBIDDEN_MCP_STATIC_HEADERS = frozenset(
+    {
+        "host",
+        "authorization",
+        "proxy-authorization",
+        "proxy-connection",
+        "cookie",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect",
+        "origin",
+        "referer",
+        "mcp-session-id",
+        "accept-encoding",
+        "accept",
+    }
+)
+_HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$")
+_AMBIGUOUS_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*$", re.IGNORECASE)
 
-    transport: Literal["stdio"] = "stdio"
-    command: str
+
+def _validate_https_mcp_url(raw_url: str, *, origin_only: bool = False) -> str:
+    s = raw_url.strip()
+    if not s or "\\" in s or any(ord(ch) <= 32 or ord(ch) == 127 for ch in s):
+        raise ValueError(f"Invalid MCP URL: {raw_url!r}")
+    parsed = urlparse(s)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Remote MCP requires https:// scheme (got {parsed.scheme!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Remote MCP URL must not contain embedded userinfo credentials")
+    if parsed.fragment:
+        raise ValueError("Remote MCP URL must not contain a fragment")
+    host = parsed.hostname
+    if not host or "*" in host or host.endswith("."):
+        raise ValueError(f"Remote MCP URL missing valid non-wildcard host: {raw_url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in remote MCP URL: {raw_url!r}") from exc
+    if port is not None and port != 443:
+        raise ValueError(f"Remote MCP requires standard HTTPS port 443 (got {port})")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        try:
+            validate_ip_is_public_unicast(str(literal))
+        except SSRFBlockedError as exc:
+            raise ValueError(str(exc)) from exc
+    elif _AMBIGUOUS_NUMERIC_HOST_RE.match(host):
+        raise ValueError(f"Ambiguous numeric host literal rejected: {host!r}")
+    if origin_only:
+        if parsed.path not in ("", "/") or parsed.query or parsed.params:
+            raise ValueError(
+                f"allowed_origins entry must be bare origin https://host (got {raw_url!r})"
+            )
+        norm_host = f"[{host.lower()}]" if ":" in host else host.lower()
+        return f"https://{norm_host}"
+    return s
+
+
+class MCPServerConfig(_StrictModel):
+    """Controlled stdio or streamable_http MCP server definition (trusted host config ONLY)."""
+
+    transport: Literal["stdio", "streamable_http"] = "stdio"
+    # stdio-only fields
+    command: str = ""
     args: list[str] = Field(default_factory=list)
     env_passthrough: list[str] = Field(default_factory=list)
     env_static: dict[str, str] = Field(default_factory=dict)
     secret_env_keys: list[str] = Field(default_factory=list)
+    # streamable_http-only fields
+    url: str | None = None
+    allowed_origins: list[str] = Field(default_factory=list)
+    auth_token_env: str | None = None
+    headers_static: dict[str, str] = Field(default_factory=dict)
+    allow_redirects: bool = False
+    # shared lifecycle/policy fields
     timeout_s: float = Field(default=30.0, ge=1.0, le=300.0)
     startup_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
     max_in_flight: int = Field(default=4, ge=1, le=32)
@@ -485,8 +561,10 @@ class MCPServerConfig(_StrictModel):
     @classmethod
     def _validate_command(cls, value: str) -> str:
         s = value.strip()
-        if not s or "\x00" in s or "\n" in s or "\r" in s:
-            raise ValueError("MCP server command must be a non-empty single-line executable")
+        if not s:
+            return ""
+        if "\x00" in s or "\n" in s or "\r" in s:
+            raise ValueError("MCP server command must be a single-line executable")
         return s
 
     @field_validator("args")
@@ -523,6 +601,48 @@ class MCPServerConfig(_StrictModel):
                 raise ValueError(f"env_static value for {k!r} must not contain NUL bytes")
         return value
 
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_https_mcp_url(value, origin_only=False)
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _validate_allowed_origins(cls, value: list[str]) -> list[str]:
+        if len(value) > 16:
+            raise ValueError("At most 16 allowed_origins per remote MCP server")
+        return [_validate_https_mcp_url(o, origin_only=True) for o in value]
+
+    @field_validator("auth_token_env")
+    @classmethod
+    def _validate_auth_token_env(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        s = value.strip()
+        if not _ENV_VAR_NAME_RE.match(s):
+            raise ValueError(f"Invalid auth_token_env variable name: {value!r}")
+        if _is_forbidden_mcp_env_key(s):
+            raise ValueError(f"Forbidden environment variable name for auth_token_env: {s!r}")
+        return s
+
+    @field_validator("headers_static")
+    @classmethod
+    def _validate_headers_static(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 16:
+            raise ValueError("headers_static cannot exceed 16 entries")
+        for k, v in value.items():
+            if not _HTTP_HEADER_NAME_RE.match(k):
+                raise ValueError(f"Invalid HTTP header name: {k!r}")
+            if k.lower() in _FORBIDDEN_MCP_STATIC_HEADERS:
+                raise ValueError(f"Forbidden static header for remote MCP: {k!r}")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                raise ValueError(f"Static header value for {k!r} contains control characters")
+            if len(v.encode("utf-8")) > 1024:
+                raise ValueError(f"Static header value for {k!r} exceeds 1024 bytes")
+        return value
+
     @field_validator("allowed_tools")
     @classmethod
     def _validate_allowed_tools(
@@ -536,6 +656,41 @@ class MCPServerConfig(_StrictModel):
                     f"Invalid MCP allowed_tool name {tname!r} (wildcards are forbidden)"
                 )
         return value
+
+    @model_validator(mode="after")
+    def _validate_transport_fields(self) -> MCPServerConfig:
+        if self.transport == "stdio":
+            if not self.command:
+                raise ValueError("stdio MCP server requires a non-empty 'command'")
+            if (
+                self.url is not None
+                or self.allowed_origins
+                or self.auth_token_env is not None
+                or self.headers_static
+                or self.allow_redirects
+            ):
+                raise ValueError("Remote HTTP fields are not permitted on transport='stdio'")
+        else:
+            if not self.url:
+                raise ValueError("streamable_http MCP server requires a non-empty 'url'")
+            if (
+                self.command
+                or self.args
+                or self.env_passthrough
+                or self.env_static
+                or self.secret_env_keys
+            ):
+                raise ValueError("stdio fields are not permitted on transport='streamable_http'")
+            if self.allowed_origins:
+                parsed = urlparse(self.url)
+                host = (parsed.hostname or "").lower()
+                norm_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+                url_origin = f"https://{norm_host}"
+                if url_origin not in self.allowed_origins:
+                    raise ValueError(
+                        f"Remote MCP url origin {url_origin!r} must be included in allowed_origins"
+                    )
+        return self
 
 
 class ExtensionsConfig(_StrictModel):

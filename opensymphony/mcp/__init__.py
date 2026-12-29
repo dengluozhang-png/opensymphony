@@ -1,6 +1,7 @@
 """Controlled MCP (Model Context Protocol) bridge for OpenSymphony M3b."""
 
 from .bridge import FrozenMCPTool, MCPBridgeManager, MCPToolAdapter, mcp_registered_tool_name
+from .http_client import MAX_SSE_EVENTS_PER_CALL, MAX_SSE_STREAM_BYTES, RemoteMCPClient
 from .schema_validator import (
     MAX_MCP_ARGS_BYTES,
     MAX_MCP_ARGS_DEPTH,
@@ -34,6 +35,8 @@ __all__ = [
     "MAX_MCP_MESSAGE_BYTES",
     "MAX_MCP_SCHEMA_BYTES",
     "MAX_MCP_SCHEMA_DEPTH",
+    "MAX_SSE_EVENTS_PER_CALL",
+    "MAX_SSE_STREAM_BYTES",
     "MAX_STDERR_BYTES",
     "MCP_PROTOCOL_VERSION",
     "FrozenMCPTool",
@@ -45,6 +48,7 @@ __all__ = [
     "MCPTimeoutError",
     "MCPToolAdapter",
     "MCPValidationError",
+    "RemoteMCPClient",
     "StdioMCPClient",
     "compute_tool_schema_sha256",
     "mcp_registered_tool_name",
