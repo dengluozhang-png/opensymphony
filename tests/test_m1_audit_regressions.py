@@ -822,17 +822,29 @@ async def test_precedent_idempotent_deny_p0_normalization_and_ignores_human(tmp_
     count = await db.read(lambda c: c.execute("SELECT COUNT(*) FROM precedents").fetchone()[0])
     assert count == 2
 
-    # Inject a human_approved row -> MUST be ignored in M1.
+    # Inject auto_observed (MUST be ignored) and human_approved (clean P1 only; never TAINTED or P0).
+    ws_key = WorkspacePathGuard(ws).workspace_root_key
     await db.write_tx(
-        lambda c: c.execute(
-            "INSERT INTO precedents (id, source, workspace_root, tool_name, path_scope, "
-            "max_risk_level, requires_clean, approved, conditions_json, reasoning, created_at) "
-            "VALUES ('hum_1', 'human_approved', ?, 'file_write', 'human/', 'P1', 1, 1, '{}', 'hi', 0)",
-            (str(ws.resolve()).casefold(),),
+        lambda c: (
+            c.execute(
+                "INSERT INTO precedents (id, source, workspace_root, tool_name, path_scope, "
+                "max_risk_level, requires_clean, approved, conditions_json, reasoning, created_at) "
+                "VALUES ('auto_1', 'auto_observed', ?, 'file_write', 'auto/', 'P1', 1, 1, '{}', 'auto', 0)",
+                (ws_key,),
+            ),
+            c.execute(
+                "INSERT INTO precedents (id, source, workspace_root, tool_name, path_scope, "
+                "max_risk_level, requires_clean, approved, conditions_json, reasoning, created_at) "
+                "VALUES ('hum_1', 'human_approved', ?, 'file_write', 'human/', 'P1', 1, 1, '{}', 'hi', 0)",
+                (ws_key,),
+            ),
         )
     )
-    ws_key = WorkspacePathGuard(ws).workspace_root_key
-    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P1", tainted=False) is None
+    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="auto/a.txt", effective_risk="P1", tainted=False) is None
+    hum_clean = await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P1", tainted=False)
+    assert hum_clean is not None and hum_clean.source == "human_approved" and hum_clean.approved is True
+    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P1", tainted=True) is None
+    assert await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="human/a.txt", effective_risk="P0", tainted=False) is None
 
     # DENY applies even on P0 and TAINTED!
     m_deny = await store.evaluate(workspace_root_key=ws_key, tool_name="file_write", rel_path="secret/pyproject.toml", effective_risk="P0", tainted=True)
@@ -1180,4 +1192,227 @@ async def test_search_corpus_blocks_all_redos_families_and_dangling_config_symli
         load_trusted_config(dangling)
 
     await storage.stop()
+
+
+async def test_file_edit_refuses_ambiguous_matches_and_file_write_guards(tmp_path: Path):
+    ws, storage, gate, _ap, _t, _b, _p, run_state, sid, rid, wid = await _make_env(tmp_path)
+    target = ws / "app.py"
+    original = "def a():\n    return 1\ndef b():\n    return 1\n"
+    target.write_bytes(original.encode("utf-8"))
+
+    try:
+        # 1. FileEditTool MUST refuse multi-match edits and leave the file byte-for-byte unchanged.
+        amb_res = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_edit",
+                params={"path": "app.py", "old_text": "return 1", "new_text": "return 2"},
+            ),
+            run_state,
+        )
+        assert amb_res.status == "error"
+        assert "2 locations" in amb_res.error
+        assert amb_res.metadata["match_count"] == 2
+        assert amb_res.metadata["match_lines"] == [2, 4]
+        assert target.read_bytes() == original.encode("utf-8")
+
+        # Unique edit with more context succeeds.
+        ok_edit = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_edit",
+                params={
+                    "path": "app.py",
+                    "old_text": "def b():\n    return 1",
+                    "new_text": "def b():\n    return 2",
+                },
+            ),
+            run_state,
+        )
+        assert ok_edit.ok
+        new_sha = ok_edit.metadata["sha256"]
+        assert target.read_bytes() == b"def a():\n    return 1\ndef b():\n    return 2\n"
+
+        # 2. FileWriteTool overwrite=False refuses overwriting existing file.
+        refuse_ow = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "app.py", "content": "clobber", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert refuse_ow.status == "error"
+        assert refuse_ow.metadata["existing_sha256"] == new_sha
+        assert b"clobber" not in target.read_bytes()
+
+        # 3. FileWriteTool expected_sha256 mismatch triggers guard; matching digest succeeds.
+        bad_sha = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "app.py", "content": "clobber", "expected_sha256": "0" * 64},
+            ),
+            run_state,
+        )
+        assert bad_sha.status == "guard_triggered"
+        assert bad_sha.metadata["existing_sha256"] == new_sha
+
+        ok_sha = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={
+                    "path": "app.py",
+                    "content": "updated\n",
+                    "overwrite": False,
+                    "expected_sha256": new_sha,
+                },
+            ),
+            run_state,
+        )
+        assert ok_sha.ok
+        assert target.read_bytes() == b"updated\n"
+
+        # 4. overwrite=False MUST succeed when creating a brand new file, then refuse second write.
+        create_new = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "brand_new.txt", "content": "first\n", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert create_new.ok
+        assert (ws / "brand_new.txt").read_bytes() == b"first\n"
+
+        refuse_second = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "brand_new.txt", "content": "second\n", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert refuse_second.status == "error"
+
+        # 5. Empty existing file is still treated as existing under overwrite=False.
+        (ws / "empty.txt").write_bytes(b"")
+        refuse_empty = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "empty.txt", "content": "x", "overwrite": False},
+            ),
+            run_state,
+        )
+        assert refuse_empty.status == "error"
+
+        # 6. expected_sha256 rejects '<absent>' sentinel & invalid non-hex; missing reports 'missing'.
+        for bad_val in ("<absent>", "not-a-sha", "abc123"):
+            bad_fmt = await gate.execute(
+                ToolInvocation(
+                    run_id=rid,
+                    worker_id=wid,
+                    session_id=sid,
+                    role="worker",
+                    trust_zone="privileged",
+                    workspace_root=str(ws),
+                    principal=Principal(id="local"),
+                    tool_name="file_write",
+                    params={"path": "missing.txt", "content": "nope", "expected_sha256": bad_val},
+                ),
+                run_state,
+            )
+            assert bad_fmt.status == "error"
+            assert not (ws / "missing.txt").exists()
+
+        missing_guard = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_write",
+                params={"path": "missing.txt", "content": "nope", "expected_sha256": "0" * 64},
+            ),
+            run_state,
+        )
+        assert missing_guard.status == "guard_triggered"
+        assert "actual=missing" in missing_guard.error
+        assert missing_guard.metadata["existing_sha256"] is None
+
+        # 7. Overlapping ambiguity ('aa' in 'aaa') is refused without mutating the file.
+        (ws / "overlap.txt").write_text("aaa", encoding="utf-8")
+        ov_res = await gate.execute(
+            ToolInvocation(
+                run_id=rid,
+                worker_id=wid,
+                session_id=sid,
+                role="worker",
+                trust_zone="privileged",
+                workspace_root=str(ws),
+                principal=Principal(id="local"),
+                tool_name="file_edit",
+                params={"path": "overlap.txt", "old_text": "aa", "new_text": "B"},
+            ),
+            run_state,
+        )
+        assert ov_res.status == "error"
+        assert ov_res.metadata["match_count"] == 2
+        assert (ws / "overlap.txt").read_text(encoding="utf-8") == "aaa"
+    finally:
+        await storage.stop()
+
 

@@ -180,12 +180,13 @@ class ExecutionGate:
         def _insert(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO tool_calls "
-                "(run_id, worker_id, role, trust_zone, tool_name, action_digest, decision, "
+                "(run_id, worker_id, principal_id, role, trust_zone, tool_name, action_digest, decision, "
                 "risk_level, tainted, taint_ids_json, params_preview, result_status, duration_ms, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     inv.run_id,
                     inv.worker_id,
+                    inv.principal.id,
                     inv.role,
                     inv.trust_zone,
                     inv.tool_name,
@@ -232,8 +233,13 @@ class ExecutionGate:
         effective_risk: RiskLevel,
         target_url: str | None,
         had_shield_approval: bool,
+        decision_used: GateDecisionKind = "allow",
+        primary_rel_path: str = "",
+        approved_taint_ids: frozenset[str] = frozenset(),
+        workspace_root_key: str = "",
+        precedent_rel_path: str = "",
     ) -> str | None:
-        """Re-check cancellation, mode downgrade, and late taints immediately before tool execution."""
+        """Re-check cancellation, mode downgrade, ALLOW->ASK drift, late taints, and live DENY precedents."""
         w_status = run_state.worker_statuses.get(inv.worker_id, "running")
         if run_state.is_cancelled() or w_status in ("suspended", "cancelled", "failed", "completed"):
             return f"run_cancelled_or_worker_{w_status}"
@@ -242,6 +248,17 @@ class ExecutionGate:
             await self.approvals.revoke_run_scopes(inv.run_id)
 
         latest_taints = frozenset(inv.taint_ids) | frozenset(run_state.tainted_ids)
+        if workspace_root_key:
+            live_prec = await self.precedents.evaluate(
+                workspace_root_key=workspace_root_key,
+                tool_name=inv.tool_name,
+                rel_path=precedent_rel_path,
+                effective_risk=effective_risk,
+                tainted=bool(latest_taints),
+            )
+            if live_prec is not None and not live_prec.approved:
+                return f"precedent_deny_added:{live_prec.id}"
+
         rechecked = decide_policy(
             tainted=bool(latest_taints),
             privileged_data_accessed=inv.privileged_data_accessed or run_state.privileged_data_accessed,
@@ -256,6 +273,23 @@ class ExecutionGate:
             return f"policy_downgraded_to_deny(mode={live_mode},tainted={bool(latest_taints)})"
         if rechecked == "SHIELD_THEN_ASK" and not had_shield_approval:
             return "late_taint_requires_shield_approval"
+        if rechecked in ("ASK", "SHIELD_THEN_ASK"):
+            if decision_used == "approved":
+                if not latest_taints.issubset(approved_taint_ids):
+                    return "late_taint_after_approval_requires_reapproval"
+                return None
+            if decision_used == "scoped_approved":
+                still_scoped = (
+                    side_effect == "local_write"
+                    and effective_risk == "P1"
+                    and live_mode == "build"
+                    and bool(primary_rel_path)
+                    and await self.approvals.has_run_scope_for_path(inv.run_id, primary_rel_path)
+                )
+                if still_scoped:
+                    return None
+                return "run_scope_revoked_requires_approval"
+            return f"policy_downgraded_to_ask(mode={live_mode},tainted={bool(latest_taints)})"
         return None
 
     async def execute(self, inv: ToolInvocation, run_state: RunRuntimeState) -> ToolResult:
@@ -446,10 +480,19 @@ class ExecutionGate:
             taint_escalation_enabled=self.gov_cfg.taint_escalation,
         )
 
+        precedent_rel_path = (
+            primary_rel_path
+            if primary_rel_path
+            else (
+                inv.tool_name
+                if not manifest.path_fields and inv.tool_name.startswith("mcp__")
+                else ""
+            )
+        )
         prec = await self.precedents.evaluate(
             workspace_root_key=path_guard.workspace_root_key,
             tool_name=inv.tool_name,
-            rel_path=primary_rel_path,
+            rel_path=precedent_rel_path,
             effective_risk=effective_risk,
             tainted=is_tainted,
         )
@@ -598,6 +641,11 @@ class ExecutionGate:
                         effective_risk=effective_risk,
                         target_url=target_url,
                         had_shield_approval=had_shield_approval,
+                        decision_used=decision_used,
+                        primary_rel_path=primary_rel_path,
+                        approved_taint_ids=combined_taints,
+                        workspace_root_key=path_guard.workspace_root_key,
+                        precedent_rel_path=precedent_rel_path,
                     )
                     if reauth_err is not None:
                         await self.budget.rollback(reservation)
@@ -641,6 +689,11 @@ class ExecutionGate:
                     effective_risk=effective_risk,
                     target_url=target_url,
                     had_shield_approval=had_shield_approval,
+                    decision_used=decision_used,
+                    primary_rel_path=primary_rel_path,
+                    approved_taint_ids=combined_taints,
+                    workspace_root_key=path_guard.workspace_root_key,
+                    precedent_rel_path=precedent_rel_path,
                 )
                 if reauth_err is not None:
                     await self.budget.rollback(reservation)
@@ -714,8 +767,16 @@ class ExecutionGate:
                         taint_ids=latest_taints_for_write,
                         run_id=inv.run_id,
                     )
-            elif manifest.side_effect == "none" and inv.tool_name in ("file_read", "search_corpus", "list_dir"):
-                if inv.tool_name in ("file_read", "search_corpus") and run_state.workspace_trust == "trusted":
+            elif manifest.side_effect == "none" and inv.tool_name in (
+                "file_read",
+                "search_corpus",
+                "list_dir",
+                "git_readonly",
+            ):
+                if (
+                    inv.tool_name in ("file_read", "search_corpus", "git_readonly")
+                    and run_state.workspace_trust == "trusted"
+                ):
                     if not run_state.privileged_data_accessed:
                         priv_updated = True
                     run_state.privileged_data_accessed = True
@@ -730,13 +791,13 @@ class ExecutionGate:
                     )
                     new_taints.update(found)
                 if run_state.workspace_trust == "untrusted" and (
-                    files_checked or inv.tool_name == "list_dir"
+                    files_checked or inv.tool_name in ("list_dir", "git_readonly")
                 ):
                     tid = await self.taint_engine.record_provenance(
                         run_id=inv.run_id,
                         session_id=None,
                         source_type="untrusted_workspace_file",
-                        source_uri=files_checked[0] if files_checked else primary_rel_path,
+                        source_uri=files_checked[0] if files_checked else primary_rel_path or inv.tool_name,
                         producer_worker_id=inv.worker_id,
                         content=canonical_json(result.output),
                     )
@@ -745,12 +806,22 @@ class ExecutionGate:
                 tid = await self.taint_engine.record_provenance(
                     run_id=inv.run_id,
                     session_id=None,
-                    source_type="web_fetch",
-                    source_uri=str(result.metadata.get("source_uri", target_url or "")),
+                    source_type=manifest.taint_source_type,
+                    source_uri=str(result.metadata.get("source_uri", target_url or inv.tool_name)),
                     producer_worker_id=inv.worker_id,
                     content=canonical_json(result.output),
                 )
                 new_taints.add(tid)
+        elif manifest.produces_taint and result.metadata.get("taint_from_error"):
+            tid = await self.taint_engine.record_provenance(
+                run_id=inv.run_id,
+                session_id=None,
+                source_type=manifest.taint_source_type,
+                source_uri=str(result.metadata.get("source_uri", target_url or inv.tool_name)),
+                producer_worker_id=inv.worker_id,
+                content=str(result.error),
+            )
+            new_taints.add(tid)
 
         if new_taints or priv_updated:
             run_state.tainted_ids.update(new_taints)

@@ -14,6 +14,7 @@ from .path_guard import PathGuardError, WorkspacePathGuard
 _MAX_FILES_SCANNED = 10_000
 _MAX_REGEX_LEN = 256
 _BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*(\\[1-9]|\(\?P=)")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _unsafe_regex_reason(pattern: str) -> str | None:
@@ -118,12 +119,38 @@ class FileReadTool(BaseTool):
         )
 
 
+def _find_match_lines(content: str, needle: str, *, max_lines: int = 50) -> tuple[int, list[int]]:
+    """Return ``(total_count, sample_1based_lines)`` including overlapping exact matches."""
+    if not needle:
+        return 0, []
+    count = 0
+    lines: list[int] = []
+    pos = 0
+    while True:
+        idx = content.find(needle, pos)
+        if idx == -1:
+            break
+        count += 1
+        if len(lines) < max_lines:
+            lines.append(content.count("\n", 0, idx) + 1)
+        pos = idx + 1
+    return count, lines
+
+
 class FileWriteTool(BaseTool):
     name = "file_write"
-    description = "Atomically write text content to a file inside the workspace."
+    description = (
+        "Atomically write text content to a file inside the workspace. "
+        "Optionally set overwrite=false or expected_sha256 to prevent blind overwrites."
+    )
     parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
-        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+        "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "overwrite": {"type": "boolean"},
+            "expected_sha256": {"type": "string"},
+        },
         "required": ["path", "content"],
     }
 
@@ -134,9 +161,49 @@ class FileWriteTool(BaseTool):
         content = params.get("content")
         if not isinstance(content, str):
             return ToolResult(status="error", error="content must be a string")
+        overwrite = params.get("overwrite", True)
+        if not isinstance(overwrite, bool):
+            return ToolResult(status="error", error="overwrite must be a boolean")
+        expected_sha = params.get("expected_sha256")
+        expected_sha_norm: str | None = None
+        if expected_sha is not None:
+            if not isinstance(expected_sha, str):
+                return ToolResult(status="error", error="expected_sha256 must be a string")
+            candidate = expected_sha.strip().lower()
+            if not _SHA256_HEX_RE.match(candidate):
+                return ToolResult(
+                    status="error",
+                    error="expected_sha256 must be a 64-char hex SHA-256 digest",
+                )
+            expected_sha_norm = candidate
+
         guard: WorkspacePathGuard = ctx.path_guard or WorkspacePathGuard(ctx.workspace_root)
         data = content.encode("utf-8")
         try:
+            if not overwrite or expected_sha_norm is not None:
+                existing_sha = await asyncio.to_thread(guard.file_sha256, raw_path)
+                file_exists = bool(existing_sha and existing_sha != "<absent>")
+                if not overwrite and expected_sha_norm is None and file_exists:
+                    return ToolResult(
+                        status="error",
+                        error=(
+                            f"Refusing to overwrite existing file {raw_path!r} "
+                            f"(sha256={existing_sha[:12]}...); pass overwrite=true or expected_sha256"
+                        ),
+                        metadata={"existing_sha256": existing_sha},
+                    )
+                if expected_sha_norm is not None and (
+                    not file_exists or existing_sha.lower() != expected_sha_norm
+                ):
+                    return ToolResult(
+                        status="guard_triggered",
+                        error=(
+                            f"File content mismatch for {raw_path!r}: "
+                            f"expected sha256={expected_sha_norm[:12]}..., "
+                            f"actual={existing_sha[:12] if file_exists else 'missing'}"
+                        ),
+                        metadata={"existing_sha256": existing_sha if file_exists else None},
+                    )
             rel_posix, digest = await asyncio.to_thread(guard.atomic_write_bytes, raw_path, data)
         except PathGuardError as exc:
             return ToolResult(status="guard_triggered", error=str(exc))
@@ -151,7 +218,10 @@ class FileWriteTool(BaseTool):
 
 class FileEditTool(BaseTool):
     name = "file_edit"
-    description = "Replace exact text once inside an existing UTF-8 workspace file."
+    description = (
+        "Replace an exact unique text match once inside an existing UTF-8 workspace file. "
+        "Fails without modifying the file if old_text matches multiple locations."
+    )
     parameters_schema: ClassVar[dict[str, Any]] = {
         "type": "object",
         "properties": {
@@ -179,8 +249,24 @@ class FileEditTool(BaseTool):
                 return ToolResult(
                     status="error", error=f"Refusing to edit non-UTF-8 file {rel_posix!r}: {exc}"
                 )
-            if old_text not in content:
+            match_count, match_lines = _find_match_lines(content, old_text)
+            if match_count == 0:
                 return ToolResult(status="error", error="old_text not found in file")
+            if match_count > 1:
+                suffix = ", ..." if match_count > len(match_lines) else ""
+                lines_str = ", ".join(str(ln) for ln in match_lines) + suffix
+                return ToolResult(
+                    status="error",
+                    error=(
+                        f"Ambiguous edit: old_text matched {match_count} locations in "
+                        f"{rel_posix!r} (lines: {lines_str}); provide more surrounding context"
+                    ),
+                    metadata={
+                        "rel_path": rel_posix,
+                        "match_count": match_count,
+                        "match_lines": match_lines,
+                    },
+                )
             current_sha = await asyncio.to_thread(guard.file_sha256, rel_posix)
             if current_sha != pre_sha:
                 return ToolResult(

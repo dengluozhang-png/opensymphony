@@ -53,6 +53,14 @@ def extract_exact_urls(text: str) -> frozenset[str]:
     return frozenset(urls)
 
 
+_POLICY_STRICTNESS: dict[PolicyAction, int] = {
+    "ALLOW": 0,
+    "ASK": 1,
+    "SHIELD_THEN_ASK": 2,
+    "DENY": 3,
+}
+
+
 def decide_policy(
     *,
     tainted: bool,
@@ -64,32 +72,43 @@ def decide_policy(
     prompt_exact_urls: frozenset[str] = frozenset(),
     taint_escalation_enabled: bool = True,
 ) -> PolicyAction:
-    """Single source of truth for risk decisions (ordered highest priority first)."""
-    # Priority 1: Lethal Trifecta exfiltration guard (exact full URL only — NO origin matching).
+    """Single source of truth for risk decisions (strictest of Lethal Trifecta & risk matrix)."""
+    # 1. Lethal Trifecta exfiltration guard (exact full URL only — NO origin matching).
+    trifecta_action: PolicyAction = "ALLOW"
     if side_effect == "external_net" and (tainted or privileged_data_accessed):
         if target_url is None:
-            return "ASK"
-        try:
-            norm = normalize_exact_url(target_url)
-        except ValueError:
-            return "DENY"
-        if norm not in prompt_exact_urls:
-            return "ASK"
+            trifecta_action = "ASK"
+        else:
+            try:
+                norm = normalize_exact_url(target_url)
+            except ValueError:
+                trifecta_action = "DENY"
+            else:
+                if norm not in prompt_exact_urls:
+                    trifecta_action = "ASK"
 
+    # 2. Risk × Mode × Taint matrix.
     effective_tainted = tainted and taint_escalation_enabled
-
     if not effective_tainted:
         if effective_risk == "P2":
-            return "ALLOW"
-        if effective_risk == "P1":
-            return "ASK" if mode == "plan" else "ALLOW"
-        return "DENY" if mode == "plan" else "ASK"
+            matrix_action: PolicyAction = "ALLOW"
+        elif effective_risk == "P1":
+            matrix_action = "ASK" if mode == "plan" else "ALLOW"
+        else:
+            matrix_action = "DENY" if mode == "plan" else "ASK"
+    else:
+        if effective_risk == "P2":
+            matrix_action = "ALLOW"
+        elif effective_risk == "P1":
+            matrix_action = "DENY" if mode == "plan" else "ASK"
+        else:
+            matrix_action = "DENY" if mode == "plan" else "SHIELD_THEN_ASK"
 
-    if effective_risk == "P2":
-        return "ALLOW"
-    if effective_risk == "P1":
-        return "DENY" if mode == "plan" else "ASK"
-    return "DENY" if mode == "plan" else "SHIELD_THEN_ASK"
+    return (
+        trifecta_action
+        if _POLICY_STRICTNESS[trifecta_action] >= _POLICY_STRICTNESS[matrix_action]
+        else matrix_action
+    )
 
 
 class TaintEngine:

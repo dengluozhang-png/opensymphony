@@ -24,6 +24,7 @@ from .config import ConfigError, SymphonyConfig, default_trusted_config_path, lo
 from .models import SecurityError
 from .runtime.engine import SymphonyEngine
 from .server.app import create_app, resolve_bind_and_auth
+from .server.auth import load_auth_keys
 from .utils.pathsafe import is_within
 
 EXIT_OK = 0
@@ -46,24 +47,32 @@ def _is_url_loopback(url: str) -> bool:
     if host == "localhost":
         try:
             infos = socket.getaddrinfo(host, parsed.port or None, type=socket.SOCK_STREAM)
-        except socket.gaierror:
-            return True
-        return all(
-            ipaddress.ip_address(info[4][0].split("%", 1)[0]).is_loopback for info in infos
-        )
+        except OSError:
+            return False
+        if not infos:
+            return False
+        try:
+            return all(
+                ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]).is_loopback for info in infos
+            )
+        except ValueError:
+            return False
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
     except ValueError:
         pass
     try:
         infos = socket.getaddrinfo(host, parsed.port or None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
+    except OSError:
         return False
     if not infos:
         return False
-    return all(
-        ipaddress.ip_address(info[4][0].split("%", 1)[0]).is_loopback for info in infos
-    )
+    try:
+        return all(
+            ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]).is_loopback for info in infos
+        )
+    except ValueError:
+        return False
 
 
 def _read_token_file_safe(token_path: Path) -> str | None:
@@ -120,20 +129,30 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             cfg.server.host = args.host
         if args.port is not None:
             cfg.server.port = args.port
-        token, origin, token_path, _is_loopback = resolve_bind_and_auth(
-            cfg.server, cfg.resolved_state_dir(), persist_token=True
-        )
         engine = SymphonyEngine(
             cfg,
             config_path=explicit_path,
             strict_startup=args.strict_startup,
         )
-        app = create_app(engine, auth_token=token, principal_origin=origin)
+        token_path: Path | None = None
+        if cfg.server.auth_keys:
+            loaded_keys = load_auth_keys(cfg.server, cfg.workspace.resolved_allowed_roots())
+            app = create_app(engine, auth_keys=loaded_keys)
+            auth_mode = f"multi-principal RBAC ({len(loaded_keys)} enabled key(s))"
+        else:
+            token, origin, token_path, _is_loopback = resolve_bind_and_auth(
+                cfg.server, cfg.resolved_state_dir(), persist_token=True
+            )
+            app = create_app(engine, auth_token=token, principal_origin=origin)
+            auth_mode = f"single-token ({origin})"
     except (ConfigError, SecurityError, ValueError) as exc:
         print(f"Configuration/security error: {exc}", file=sys.stderr)
         return EXIT_CONFIG_OR_AUTH
 
-    print(f"OpenSymphony {__version__} listening on http://{cfg.server.host}:{cfg.server.port}")
+    print(
+        f"OpenSymphony {__version__} listening on http://{cfg.server.host}:{cfg.server.port} "
+        f"[auth={auth_mode}]"
+    )
     if token_path is not None:
         print(f"Ephemeral daemon token written (0600) to: {token_path}")
     print("Security boundaries:")

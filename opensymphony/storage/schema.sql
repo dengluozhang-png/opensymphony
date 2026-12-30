@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS taint_provenance (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     source_type TEXT NOT NULL CHECK (source_type IN (
-        'web_fetch', 'untrusted_workspace_file', 'scout_output', 'tainted_artifact'
+        'web_fetch', 'untrusted_workspace_file', 'scout_output', 'tainted_artifact', 'mcp_output'
     )),
     source_uri TEXT NOT NULL,
     producer_worker_id TEXT NOT NULL,
@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     worker_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     trust_zone TEXT NOT NULL,
     tool_name TEXT NOT NULL,
@@ -194,3 +195,14 @@ CREATE TABLE IF NOT EXISTS precedents (
 );
 CREATE INDEX IF NOT EXISTS idx_precedents_lookup
     ON precedents(source, workspace_root, tool_name);
+
+CREATE TABLE IF NOT EXISTS precedent_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    precedent_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('created', 'updated', 'revoked')),
+    principal_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_precedent_audit_pid
+    ON precedent_audit_log(precedent_id, id);

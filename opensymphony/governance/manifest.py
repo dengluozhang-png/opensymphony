@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..models import RiskLevel, SideEffect, TrustZone
+from ..models import RiskLevel, SideEffect, TaintSourceType, TrustZone
 from ..tools.base import BaseTool
 from ..tools.fs_tools import (
     FileDeleteTool,
@@ -14,6 +14,7 @@ from ..tools.fs_tools import (
     ListDirTool,
     SearchCorpusTool,
 )
+from ..tools.git_tools import GitReadOnlyTool
 from ..tools.web_tools import WebFetchTool
 
 
@@ -26,6 +27,7 @@ class ToolManifest:
     path_fields: tuple[str, ...] = ()
     url_fields: tuple[str, ...] = ()
     produces_taint: bool = False
+    taint_source_type: TaintSourceType = "web_fetch"
     timeout_s: float = 30.0
     max_output_bytes: int = 65536
     max_calls_per_run: int = 20
@@ -41,6 +43,9 @@ class ToolRegistry:
         if tool.name != manifest.name:
             raise ValueError(f"Tool name {tool.name!r} != manifest name {manifest.name!r}")
         self._entries[manifest.name] = (tool, manifest)
+
+    def unregister(self, name: str) -> bool:
+        return self._entries.pop(name, None) is not None
 
     def get(self, name: str) -> tuple[BaseTool, ToolManifest] | None:
         return self._entries.get(name)
@@ -82,6 +87,15 @@ BUILTIN_MANIFESTS: tuple[ToolManifest, ...] = (
         allowed_zones=frozenset({"privileged"}),
         path_fields=("path",),
         max_calls_per_run=40,
+    ),
+    ToolManifest(
+        name="git_readonly",
+        risk_level="P2",
+        side_effect="none",
+        allowed_zones=frozenset({"privileged", "judge_isolated"}),
+        path_fields=(),
+        timeout_s=15.0,
+        max_calls_per_run=30,
     ),
     ToolManifest(
         name="file_write",
@@ -126,6 +140,7 @@ def create_default_registry() -> ToolRegistry:
         "file_read": FileReadTool(),
         "search_corpus": SearchCorpusTool(),
         "list_dir": ListDirTool(),
+        "git_readonly": GitReadOnlyTool(),
         "file_write": FileWriteTool(),
         "file_edit": FileEditTool(),
         "file_delete": FileDeleteTool(),

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
+import secrets
 import sqlite3
+import stat
 import time
 import uuid
 from collections import deque
@@ -16,14 +19,35 @@ from typing import Any
 import httpx
 
 from ..config import (
+    ConfigError,
     SymphonyConfig,
     default_trusted_config_path,
     load_and_merge_project_config,
+)
+from ..extensions import (
+    MAX_ADVISORY_RECALL_BYTES,
+    MAX_METHOD_CARDS,
+    METHOD_CARD_ID_RE,
+    PRECEDENT_MIRROR_TIMEOUT_S,
+    MemoryRecallItem,
+    MemoryRecallProvider,
+    MethodCardError,
+    MethodCardProvider,
+    PrecedentBackend,
+    SoftLintHook,
+    build_advisory_recall_query,
+    format_advisory_recall_block,
+    resolve_method_cards_context,
+    run_soft_lint_hooks,
+    safe_recall_advisory,
+    safe_store_clean_summary,
+    sanitize_advisory_recall_item,
 )
 from ..governance import (
     ApprovalManager,
     BudgetTracker,
     ExecutionGate,
+    PrecedentError,
     PrecedentStore,
     RunRuntimeState,
     TaintEngine,
@@ -41,7 +65,6 @@ from .scout_runner import ScoutSubprocessRunner
 from .worker import run_isolated_judge, run_worker_loop
 
 _ROLE_SHORTHAND_RE = re.compile(r"^@(scout|crit|shield|plan)\s+(.+)$", re.DOTALL)
-_METHOD_CARD_ID_RE = re.compile(r"^[a-z0-9_:/-]{1,64}$")
 MAX_HANDOFF_PROMPT_BYTES = 16 * 1024
 MAX_RUN_PROMPT_BYTES = 64 * 1024
 
@@ -64,12 +87,22 @@ class SymphonyEngine:
         llm_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
         scout_runner: ScoutSubprocessRunner | None = None,
         use_scout_subprocess: bool = True,
+        method_card_provider: MethodCardProvider | None = None,
+        soft_lint_hooks: list[SoftLintHook] | None = None,
+        precedent_backend: PrecedentBackend | None = None,
+        memory_recall_provider: MemoryRecallProvider | None = None,
     ) -> None:
         self.config = config
         self.strict_startup = strict_startup
         self.state_dir = config.resolved_state_dir()
         self.db_path = self.state_dir / "symphony.db"
         self.config_path = (config_path or default_trusted_config_path()).resolve()
+        self.method_card_provider = method_card_provider
+        self.soft_lint_hooks: list[SoftLintHook] = list(soft_lint_hooks or [])
+        self.precedent_backend = precedent_backend
+        self.memory_recall_provider = memory_recall_provider
+        self._owned_precedent_backend = False
+        self._owned_memory_provider = False
 
         from ..server.sse import EventBroker
 
@@ -94,7 +127,35 @@ class SymphonyEngine:
         self.precedents = PrecedentStore(self.storage)
         self.scout_runner = scout_runner or (ScoutSubprocessRunner() if use_scout_subprocess else None)
 
+        from ..mcp import MCPBridgeManager
+
+        self.mcp_bridge = MCPBridgeManager(
+            config.mcp_servers,
+            registry=self.registry,
+            redactor=self.storage.redactor,
+        )
+
         forbidden_roots = [self.state_dir, self.config_path.parent.resolve()]
+        self._agora_path: Path | None = None
+        self._hippo_path: Path | None = None
+        if config.extensions.agora_precedent_path:
+            self._agora_path = self._anchor_extension_path(
+                config.extensions.agora_precedent_path
+            )
+            forbidden_roots.append(self._agora_path)
+            forbidden_roots.append(self._agora_path.resolve())
+        if config.extensions.hippo_memory_path:
+            self._hippo_path = self._anchor_extension_path(config.extensions.hippo_memory_path)
+            hippo_res = self._hippo_path.resolve()
+            forbidden_roots.extend(
+                [
+                    self._hippo_path,
+                    hippo_res,
+                    Path(f"{hippo_res}-wal"),
+                    Path(f"{hippo_res}-shm"),
+                    Path(f"{hippo_res}-journal"),
+                ]
+            )
         self.gate = ExecutionGate(
             registry=self.registry,
             storage=self.storage,
@@ -118,12 +179,108 @@ class SymphonyEngine:
         self._run_lock = asyncio.Lock()
         self._started = False
 
+    def _anchor_extension_path(self, raw: str) -> Path:
+        """Resolve relative extension paths deterministically against ``self.state_dir``."""
+        expanded = Path(os.path.expanduser(raw))
+        if not expanded.is_absolute():
+            return self.state_dir / expanded
+        return expanded
+
+    @staticmethod
+    def _validate_extension_file_path(raw_path: Path, label: str) -> Path:
+        # Reject symlinked ancestor directories (ignoring OS-level root links like /var or /tmp).
+        system_root_symlinks = {"/tmp", "/var", "/var/tmp", "/etc"}
+        for ancestor in raw_path.parents:
+            anc_str = str(ancestor)
+            if anc_str in system_root_symlinks or len(ancestor.parts) <= 1:
+                continue
+            if os.path.lexists(ancestor) and ancestor.is_symlink():
+                raise ConfigError(f"Refusing symlinked parent directory for {label}: {raw_path!r}")
+
+        if os.path.lexists(raw_path):
+            try:
+                st = os.lstat(raw_path)
+            except OSError as exc:
+                raise ConfigError(f"Cannot stat {label} ({raw_path!r}): {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ConfigError(f"Refusing symlink for {label}: {raw_path!r}")
+            if stat.S_ISDIR(st.st_mode):
+                raise ConfigError(f"Refusing directory path for {label}: {raw_path!r}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"Refusing non-regular file for {label}: {raw_path!r}")
+
+        resolved = raw_path.resolve()
+        if resolved.parent.exists() and not resolved.parent.is_dir():
+            raise ConfigError(f"Parent of {label} is not a directory: {raw_path!r}")
+        return resolved
+
+    async def _init_configured_adapters(self) -> None:
+        ext_cfg = self.config.extensions
+        if self.precedent_backend is None and self._agora_path is not None:
+            agora_path = self._validate_extension_file_path(
+                self._agora_path, "extensions.agora_precedent_path"
+            )
+            from ..adapters.agora import AgoraPrecedentBackend
+
+            try:
+                backend = AgoraPrecedentBackend(
+                    agora_path, redact_fn=self.storage.redactor.redact_text
+                )
+            except ImportError as exc:
+                raise ConfigError(str(exc)) from exc
+            if backend.load_error is not None:
+                raise ConfigError(
+                    f"Configured Agora precedent chain is corrupted: {backend.load_error}"
+                )
+            self.precedent_backend = backend
+            self._owned_precedent_backend = True
+
+        if self.memory_recall_provider is None and self._hippo_path is not None:
+            hippo_path = self._validate_extension_file_path(
+                self._hippo_path, "extensions.hippo_memory_path"
+            )
+            from ..adapters.hippo import HippoMemoryRecallProvider
+
+            try:
+                self.memory_recall_provider = HippoMemoryRecallProvider(
+                    hippo_path, mode=ext_cfg.hippo_mode
+                )
+            except ImportError as exc:
+                raise ConfigError(str(exc)) from exc
+            self._owned_memory_provider = True
+
+    async def _close_owned_adapters(self) -> None:
+        try:
+            if self._owned_memory_provider and self.memory_recall_provider is not None:
+                close_fn = getattr(self.memory_recall_provider, "close", None)
+                if callable(close_fn):
+                    try:
+                        await close_fn()
+                    except Exception as exc:  # noqa: BLE001 — cleanup must not abort shutdown/rollback
+                        logging.getLogger(__name__).warning(
+                            "Owned memory_recall_provider.close() failed: %s", exc
+                        )
+        finally:
+            if self._owned_memory_provider:
+                self.memory_recall_provider = None
+                self._owned_memory_provider = False
+            if self._owned_precedent_backend:
+                self.precedent_backend = None
+                self._owned_precedent_backend = False
+
     async def start(self) -> None:
         if self._started:
             return
         await self.storage.start()
-        await self.storage.reconcile_orphans_on_startup()
-        await self.precedents.seed_policy_precedents(self.config.governance.policy_precedents)
+        try:
+            await self.precedents.seed_policy_precedents(self.config.governance.policy_precedents)
+            await self._init_configured_adapters()
+            await self.mcp_bridge.start()
+        except Exception:
+            await self.mcp_bridge.stop()
+            await self._close_owned_adapters()
+            await self.storage.stop()
+            raise
         self._started = True
 
     async def stop(self) -> None:
@@ -134,6 +291,8 @@ class SymphonyEngine:
         if self._active_tasks:
             await asyncio.gather(*list(self._active_tasks.values()), return_exceptions=True)
         await self.gate.wait_background_tasks()
+        await self.mcp_bridge.stop()
+        await self._close_owned_adapters()
         await self.router.aclose()
         await self.storage.stop()
         self._started = False
@@ -152,6 +311,7 @@ class SymphonyEngine:
             return "block", [{"severity": "high", "message": "approval record missing"}]
         run_id = row["run_id"]
         shield_wid = f"shield_{uuid.uuid4().hex[:8]}"
+        sanitized_params = self.storage.redactor.sanitize_value(params)
         artifact = canonical_json(
             {
                 "approval_id": approval_id,
@@ -160,9 +320,44 @@ class SymphonyEngine:
                 "risk_level": row["risk_level"],
                 "tainted": bool(row["tainted"]),
                 "taint_ids": json.loads(row["taint_ids_json"]),
-                "params": params,
+                "params": sanitized_params,
             }
         )
+        extra_blocks: list[str] = []
+        if (
+            self.memory_recall_provider is not None
+            and self.config.extensions.advisory_recall_in_shield
+        ):
+            query = build_advisory_recall_query(
+                row["tool_name"],
+                sanitized_params,
+                redact_fn=self.storage.redactor.redact_text,
+            )
+            recalled = await safe_recall_advisory(
+                self.memory_recall_provider,
+                query,
+                top_k=self.config.extensions.advisory_recall_top_k,
+                min_confidence=self.config.extensions.advisory_recall_min_confidence,
+                timeout_s=2.0,
+            )
+            if recalled:
+                redacted_items = [
+                    MemoryRecallItem(
+                        memory_id=it.memory_id,
+                        kind=it.kind,
+                        text=self.storage.redactor.redact_text(it.text),
+                        confidence=it.confidence,
+                        parent_version=it.parent_version,
+                        overruled=it.overruled,
+                    )
+                    for it in recalled
+                ]
+                advisory_block = format_advisory_recall_block(
+                    redacted_items, nonce=secrets.token_hex(8)
+                )
+                if advisory_block:
+                    extra_blocks.append(advisory_block)
+
         pb = PrefixBuilder(workspace_header="Role: isolated Shield security reviewer.")
         return await run_isolated_judge(
             judge_role="shield",
@@ -176,6 +371,7 @@ class SymphonyEngine:
             ),
             router=self.router,
             prefix_builder=pb,
+            extra_untrusted_blocks=extra_blocks or None,
         )
 
     def _validate_workspace_root(
@@ -246,15 +442,48 @@ class SymphonyEngine:
         )
         return await self.get_session(sid)
 
-    async def list_sessions(self, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    async def list_sessions(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        allowed_workspaces: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
         lim = min(max(1, limit), 200)
         off = max(0, offset)
-        rows = await self.storage.read(
-            lambda c: c.execute(
-                "SELECT * FROM sessions ORDER BY created_at DESC LIMIT ? OFFSET ?", (lim, off)
-            ).fetchall()
-        )
-        return [self._serialize_session(r) for r in rows]
+        if not allowed_workspaces:
+            rows = await self.storage.read(
+                lambda c: c.execute(
+                    "SELECT * FROM sessions ORDER BY created_at DESC LIMIT ? OFFSET ?", (lim, off)
+                ).fetchall()
+            )
+            return [self._serialize_session(r) for r in rows]
+        allowed_paths = [Path(w).resolve() for w in allowed_workspaces]
+        matched: list[dict[str, Any]] = []
+        batch_size = 200
+        batch_offset = 0
+        target_count = off + lim
+        while len(matched) < target_count:
+            batch = await self.storage.read(
+                lambda c, bs=batch_size, bo=batch_offset: c.execute(
+                    "SELECT * FROM sessions ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+                    (bs, bo),
+                ).fetchall()
+            )
+            if not batch:
+                break
+            for r in batch:
+                raw_ws = str(r["workspace_root"] or "")
+                try:
+                    resolved = Path(raw_ws).resolve()
+                except (OSError, ValueError):
+                    continue
+                if any(is_within(resolved, ap) for ap in allowed_paths):
+                    matched.append(self._serialize_session(r))
+            if len(batch) < batch_size:
+                break
+            batch_offset += batch_size
+        return matched[off : off + lim]
 
     async def get_session(self, session_id: str) -> dict[str, Any]:
         row = await self.storage.read(
@@ -378,6 +607,15 @@ class SymphonyEngine:
             "user",
             {"text": clean_prompt, "handoff_from": session_id, "declassified_by": principal.id},
         )
+        if self.memory_recall_provider is not None:
+            redacted_summary = self.storage.redactor.redact_text(clean_prompt)
+            await safe_store_clean_summary(
+                self.memory_recall_provider,
+                session_id=new_sid,
+                text=redacted_summary,
+                principal_id=principal.id,
+                parent_session_id=session_id,
+            )
         return await self.get_session(new_sid)
 
     async def start_run(
@@ -392,11 +630,12 @@ class SymphonyEngine:
         fail_fast: bool = False,
         method_cards: list[str] | None = None,
     ) -> dict[str, Any]:
-        for card_id in method_cards or []:
-            if not _METHOD_CARD_ID_RE.match(card_id):
+        requested_cards = list(method_cards or [])
+        if len(requested_cards) > MAX_METHOD_CARDS:
+            raise EngineError(f"At most {MAX_METHOD_CARDS} method_cards allowed per run", 400)
+        for card_id in requested_cards:
+            if not METHOD_CARD_ID_RE.match(card_id):
                 raise EngineError(f"Invalid method_card id: {card_id!r}", 400)
-        if len(method_cards or []) > 10:
-            raise EngineError("At most 10 method_cards allowed per run", 400)
 
         entry_role = role or "worker"
         clean_prompt = prompt or ""
@@ -432,6 +671,36 @@ class SymphonyEngine:
                     raise EngineError(str(exc), 503) from exc
         else:
             raise EngineError(f"Unsupported run kind: {kind!r}", 400)
+
+        card_context = ""
+        card_resolution: dict[str, list[str]] | None = None
+        if requested_cards:
+            # Cheap preflight checks before invoking external CardForge provider (lock-free).
+            if session_id in self._deleting_sessions:
+                raise EngineError(f"Session {session_id!r} is being deleted", 409)
+            await self.get_session(session_id)
+            pre_mono = time.monotonic()
+            pre_cutoff = pre_mono - 60.0
+            active_recent = sum(1 for ts in self._run_timestamps if ts >= pre_cutoff)
+            if active_recent >= self.config.server.run_rate_limit_per_minute:
+                raise EngineError("run_rate_limit_per_minute exceeded", 429)
+            if len(self._active_runs) >= self.config.server.max_concurrent_runs:
+                raise EngineError("Server max_concurrent_runs reached", 429)
+            existing_pre = self._session_active_run.get(session_id)
+            if existing_pre is not None:
+                raise EngineError(
+                    f"Session {session_id!r} already has an active run ({existing_pre})", 409
+                )
+            try:
+                card_context, resolved_ids, missing_ids = await resolve_method_cards_context(
+                    self.method_card_provider, requested_cards
+                )
+            except ValueError as exc:
+                raise EngineError(str(exc), 400) from exc
+            except MethodCardError as exc:
+                safe_msg = self.storage.sanitize_text(str(exc), max_bytes=512)
+                raise EngineError(safe_msg, exc.status_code) from exc
+            card_resolution = {"resolved": resolved_ids, "missing": missing_ids}
 
         # Serialize all in-flight Runs per Session (plan or build) and snapshot session inside lock.
         async with self._run_lock:
@@ -511,22 +780,23 @@ class SymphonyEngine:
             self._session_active_run[session_id] = rid
             self._run_timestamps.append(now_mono)
 
-            await self.storage.emit_events(
-                [
-                    (
-                        rid,
-                        "",
-                        "run.started",
-                        {
-                            "session_id": session_id,
-                            "mode": mode_snapshot,
-                            "kind": kind,
-                            "entry_role": entry_role,
-                            "tainted": bool(inherited_taints),
-                        },
-                    )
-                ]
-            )
+            initial_events: list[tuple[str, str, str, dict[str, Any]]] = [
+                (
+                    rid,
+                    "",
+                    "run.started",
+                    {
+                        "session_id": session_id,
+                        "mode": mode_snapshot,
+                        "kind": kind,
+                        "entry_role": entry_role,
+                        "tainted": bool(inherited_taints),
+                    },
+                )
+            ]
+            if card_resolution is not None:
+                initial_events.append((rid, "", "run.method_cards_resolved", card_resolution))
+            await self.storage.emit_events(initial_events)
 
             prompt_urls = (
                 extract_exact_urls(clean_prompt)
@@ -544,6 +814,7 @@ class SymphonyEngine:
                     fail_fast=fail_fast,
                     prior_messages=prior_messages,
                     prompt_exact_urls=prompt_urls,
+                    card_context=card_context,
                 )
             )
             self._active_tasks[rid] = task
@@ -562,6 +833,7 @@ class SymphonyEngine:
         fail_fast: bool,
         prior_messages: list[dict[str, Any]],
         prompt_exact_urls: frozenset[str],
+        card_context: str = "",
     ) -> None:
         pb = PrefixBuilder(
             workspace_header=f"Workspace trust: {run_state.workspace_trust}."
@@ -584,6 +856,7 @@ class SymphonyEngine:
                     budget=self.budget,
                     prefix_builder=pb,
                     prior_messages=prior_messages,
+                    task_context=card_context,
                     initial_taint_ids=frozenset(run_state.tainted_ids),
                     prompt_exact_urls=prompt_exact_urls,
                 )
@@ -612,6 +885,7 @@ class SymphonyEngine:
                         privileged_data_accessed=run_state.privileged_data_accessed,
                         parent=run_state,
                     )
+                    combined_ctx = "\n\n".join(p for p in (card_context, task_ctx) if p.strip())
                     out, nt, _ph = await run_worker_loop(
                         worker_id=wid,
                         role_name=spec.role,
@@ -624,7 +898,7 @@ class SymphonyEngine:
                         gate=self.gate,
                         budget=self.budget,
                         prefix_builder=pb,
-                        task_context=task_ctx,
+                        task_context=combined_ctx,
                         untrusted_blocks=untrusted_blocks,
                         initial_taint_ids=merged_taints,
                         prompt_exact_urls=extract_exact_urls(spec.prompt),
@@ -647,6 +921,22 @@ class SymphonyEngine:
                     merged_final.update(r.taint_ids)
                 run_state.tainted_ids.update(merged_final)
                 final_taints = frozenset(merged_final)
+
+            if self.soft_lint_hooks:
+                changed_paths = await self._collect_changed_paths(rid)
+                findings = await run_soft_lint_hooks(
+                    self.soft_lint_hooks,
+                    run_id=rid,
+                    workspace_root=run_state.workspace_root,
+                    output_text=out_text,
+                    changed_paths=changed_paths,
+                    redact_fn=self.storage.redactor.redact_text,
+                )
+                if findings:
+                    safe_findings = self.storage.redactor.sanitize_value(findings)
+                    await self.storage.emit_events(
+                        [(rid, "", "run.soft_lint", {"findings": safe_findings})]
+                    )
 
             now = time.time()
             safe_out = self.storage.sanitize_text(out_text)
@@ -898,6 +1188,306 @@ class SymphonyEngine:
             "taint_provenance": [dict(r) for r in taint_rows],
         }
 
+    async def _collect_changed_paths(self, run_id: str) -> list[str]:
+        rows = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT params_preview FROM tool_calls "
+                "WHERE run_id=? AND decision IN ('allow', 'approved', 'scoped_approved') "
+                "AND tool_name IN ('file_write', 'file_edit', 'file_delete') "
+                "ORDER BY id ASC",
+                (run_id,),
+            ).fetchall()
+        )
+        seen: set[str] = set()
+        out: list[str] = []
+        for r in rows:
+            try:
+                parsed = json.loads(r["params_preview"])
+            except (ValueError, TypeError):
+                continue
+            p = parsed.get("path") if isinstance(parsed, dict) else None
+            if isinstance(p, str) and p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    async def create_human_precedent(
+        self,
+        *,
+        workspace_root: str,
+        tool_name: str,
+        path_scope: str,
+        max_risk_level: str,
+        approved: bool,
+        principal: Principal,
+        reasoning: str = "",
+        expires_at: float | None = None,
+    ) -> dict[str, Any]:
+        resolved_ws, _ = self._validate_workspace_root(workspace_root, None)
+        entry = self.registry.get(tool_name)
+        if entry is None:
+            raise EngineError(f"Unknown or unregistered tool: {tool_name!r}", 400)
+        _tool, manifest = entry
+        try:
+            rec = await self.precedents.create_human_precedent(
+                workspace_root=str(resolved_ws),
+                tool_name=tool_name,
+                path_scope=path_scope,
+                max_risk_level=max_risk_level,  # type: ignore[arg-type]
+                approved=approved,
+                principal=principal,
+                reasoning=reasoning,
+                expires_at=expires_at,
+                tool_side_effect=manifest.side_effect,
+            )
+            payload = rec.to_dict()
+            if self.precedent_backend is not None:
+                try:
+                    # Note: asyncio.wait_for cannot cancel an already-running thread inside
+                    # asyncio.to_thread; a timed-out write may finish asynchronously in the background.
+                    entry_hash = await asyncio.wait_for(
+                        self.precedent_backend.record_precedent(payload),
+                        timeout=PRECEDENT_MIRROR_TIMEOUT_S,
+                    )
+                    payload["backend_synced"] = True
+                    payload["backend_entry_hash"] = entry_hash
+                except Exception as exc:
+                    if not approved:
+                        raise EngineError(
+                            "DENY precedent saved locally in SQLite but failed to mirror "
+                            f"to precedent_backend: {type(exc).__name__}",
+                            503,
+                        ) from exc
+                    payload["backend_synced"] = False
+            return payload
+        except PrecedentError as exc:
+            raise EngineError(str(exc), exc.status_code) from exc
+
+    async def list_precedents(
+        self,
+        *,
+        workspace_root: str | None = None,
+        source: str | None = None,
+        include_expired: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+        allowed_workspaces: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
+        ws_filter: str | None = None
+        if workspace_root is not None:
+            resolved_ws, _ = self._validate_workspace_root(workspace_root, None)
+            ws_filter = str(resolved_ws)
+        if not allowed_workspaces:
+            items = await self.precedents.list_precedents(
+                workspace_root=ws_filter,
+                source=source,
+                include_expired=include_expired,
+                limit=limit,
+                offset=offset,
+            )
+            return [r.to_dict() for r in items]
+        allowed_paths = [Path(w).resolve() for w in allowed_workspaces]
+        off = max(0, offset)
+        lim = min(max(1, limit), 500)
+        target_count = off + lim
+        batch_size = 200
+        batch_offset = 0
+        filtered: list[dict[str, Any]] = []
+        while len(filtered) < target_count:
+            batch = await self.precedents.list_precedents(
+                workspace_root=ws_filter,
+                source=source,
+                include_expired=include_expired,
+                limit=batch_size,
+                offset=batch_offset,
+            )
+            if not batch:
+                break
+            for r in batch:
+                # Global policy precedents (workspace_root='*') apply to all workspaces and stay visible.
+                if r.workspace_root == "*":
+                    filtered.append(r.to_dict())
+                    continue
+                try:
+                    resolved = Path(r.workspace_root).resolve()
+                except (OSError, ValueError):
+                    continue
+                if any(is_within(resolved, ap) for ap in allowed_paths):
+                    filtered.append(r.to_dict())
+            if len(batch) < batch_size:
+                break
+            batch_offset += batch_size
+        return filtered[off : off + lim]
+
+    async def revoke_precedent(
+        self, precedent_id: str, *, principal: Principal | None = None
+    ) -> dict[str, Any]:
+        try:
+            await self.precedents.revoke_precedent(precedent_id, principal=principal)
+            result: dict[str, Any] = {"id": precedent_id, "revoked": True}
+            if self.precedent_backend is not None:
+                actor = principal.id if principal is not None else "unknown"
+                try:
+                    synced = await asyncio.wait_for(
+                        self.precedent_backend.record_revocation(
+                            precedent_id, principal_id=actor
+                        ),
+                        timeout=PRECEDENT_MIRROR_TIMEOUT_S,
+                    )
+                    result["backend_synced"] = bool(synced)
+                except Exception:  # noqa: BLE001 — local SQLite revocation is authoritative
+                    result["backend_synced"] = False
+            return result
+        except PrecedentError as exc:
+            raise EngineError(str(exc), exc.status_code) from exc
+
+    async def recall_advisory_memory(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        min_confidence: float = 0.0,
+        timeout_s: float = 3.0,
+        max_item_bytes: int = MAX_ADVISORY_RECALL_BYTES,
+    ) -> list[dict[str, Any]]:
+        """Advisory-only cross-session memory lookup (never grants ALLOW or enters gate)."""
+        items = await safe_recall_advisory(
+            self.memory_recall_provider,
+            query,
+            top_k=top_k,
+            min_confidence=min_confidence,
+            timeout_s=timeout_s,
+        )
+        return [
+            sanitize_advisory_recall_item(
+                it,
+                redact_fn=self.storage.redactor.redact_text,
+                max_bytes=max_item_bytes,
+            )
+            for it in items
+        ]
+
+    async def get_run_workspace_root(self, run_id: str) -> str:
+        row = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT s.workspace_root FROM runs r "
+                "JOIN sessions s ON s.id = r.session_id WHERE r.id=?",
+                (run_id,),
+            ).fetchone()
+        )
+        if row is None:
+            raise EngineError(f"Run {run_id!r} not found", 404)
+        return str(row["workspace_root"])
+
+    async def get_approval_workspace_root(self, approval_id: str) -> str | None:
+        row = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT s.workspace_root FROM approvals a "
+                "JOIN runs r ON r.id = a.run_id "
+                "JOIN sessions s ON s.id = r.session_id WHERE a.id=?",
+                (approval_id,),
+            ).fetchone()
+        )
+        return str(row["workspace_root"]) if row is not None else None
+
+    async def get_precedent_workspace_root(self, precedent_id: str) -> str | None:
+        row = await self.storage.read(
+            lambda c: c.execute(
+                "SELECT workspace_root FROM precedents WHERE id=?",
+                (precedent_id,),
+            ).fetchone()
+        )
+        return str(row["workspace_root"]) if row is not None else None
+
+    async def list_pending_approvals(
+        self,
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        allowed_workspaces: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
+        """Return pending approvals with optional fail-soft, bounded advisory memory references."""
+        rows = await self.approvals.list_pending(session_id=session_id, run_id=run_id)
+        allowed_paths = [Path(w).resolve() for w in allowed_workspaces] if allowed_workspaces else []
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ws_root = str(r.get("workspace_root") or "")
+            if allowed_paths:
+                if not ws_root:
+                    continue
+                try:
+                    target = Path(ws_root).resolve()
+                except (OSError, ValueError):
+                    continue
+                if not any(is_within(target, ap) for ap in allowed_paths):
+                    continue
+            out.append(
+                {
+                    "id": r["id"],
+                    "run_id": r["run_id"],
+                    "worker_id": r["worker_id"],
+                    "workspace_root": ws_root,
+                    "tool_name": r["tool_name"],
+                    "action_digest": r["action_digest"],
+                    "base_file_sha256": r["base_file_sha256"],
+                    "risk_level": r["risk_level"],
+                    "tainted": bool(r["tainted"]),
+                    "taint_chain": json.loads(r["taint_ids_json"]),
+                    "diff_preview": r["diff_preview"],
+                    "require_shield_approve": bool(r["require_shield_approve"]),
+                    "shield_verdict": r["shield_verdict"],
+                    "shield_findings": json.loads(r["shield_findings_json"]),
+                    "status": r["status"],
+                    "created_at": r["created_at"],
+                    "expires_at": r["expires_at"],
+                    "advisory_memory": [],
+                }
+            )
+        # Skip global unscoped Hippo recall for workspace-scoped principals to prevent cross-workspace leaks.
+        if (
+            out
+            and not allowed_workspaces
+            and self.memory_recall_provider is not None
+            and self.config.extensions.advisory_recall_in_approvals
+        ):
+            ext_cfg = self.config.extensions
+            capped = out[:20]
+
+            async def _enrich(item: dict[str, Any]) -> None:
+                query = build_advisory_recall_query(
+                    item["tool_name"],
+                    item["diff_preview"],
+                    redact_fn=self.storage.redactor.redact_text,
+                )
+                if not query:
+                    return
+                item["advisory_memory"] = await self.recall_advisory_memory(
+                    query,
+                    top_k=ext_cfg.advisory_recall_top_k,
+                    min_confidence=ext_cfg.advisory_recall_min_confidence,
+                    timeout_s=1.5,
+                    max_item_bytes=1024,
+                )
+
+            await asyncio.gather(*(_enrich(item) for item in capped), return_exceptions=True)
+
+            # Enforce a total 64 KiB cap across all enriched advisory_memory entries per response.
+            total_budget = 65536
+            used = 0
+            for item in capped:
+                kept: list[dict[str, Any]] = []
+                for mem in item["advisory_memory"]:
+                    sz = len(json.dumps(mem, ensure_ascii=False).encode("utf-8"))
+                    if used + sz > total_budget:
+                        break
+                    kept.append(mem)
+                    used += sz
+                item["advisory_memory"] = kept
+        return out
+
+    def list_mcp_servers(self) -> list[dict[str, Any]]:
+        return self.mcp_bridge.describe_servers()
+
     def status_summary(self) -> dict[str, Any]:
         from .. import HONEST_SECURITY_BOUNDARIES, __version__
 
@@ -915,6 +1505,14 @@ class SymphonyEngine:
                 for name, r in self.config.roles.items()
             },
             "active_runs_count": len(self._active_runs),
+            "extensions": {
+                "method_card_provider": self.method_card_provider is not None,
+                "soft_lint_hooks_count": len(self.soft_lint_hooks),
+                "human_precedents_enabled": True,
+                "precedent_backend": self.precedent_backend is not None,
+                "memory_recall_provider": self.memory_recall_provider is not None,
+            },
+            "mcp_servers": self.mcp_bridge.summary(),
             "honest_security_boundaries": list(HONEST_SECURITY_BOUNDARIES),
         }
 
