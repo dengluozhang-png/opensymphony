@@ -16,11 +16,13 @@ class LLMError(Exception):
         status_code: int = 502,
         retryable: bool = False,
         error_type: str = "llm_error",
+        retry_after_s: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
         self.error_type = error_type
+        self.retry_after_s = retry_after_s
 
 
 class ProviderNotConfiguredError(LLMError):

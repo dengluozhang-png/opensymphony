@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import email.utils
 import json
 import logging
+import math
 import os
+import random
+import re
+import ssl
 import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC
 from typing import Any
 
 import httpx
@@ -20,6 +26,10 @@ logger = logging.getLogger("symphony.llm")
 
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 _MAX_ERROR_BYTES = 8 * 1024
+_RETRY_BASE_DELAY_S = 0.5
+_RETRY_429_BASE_DELAY_S = 2.0
+_RETRY_MAX_BACKOFF_S = 30.0
+_MAX_RETRY_AFTER_S = 60.0
 OnTextDelta = Callable[[str], Awaitable[None]]
 
 
@@ -44,6 +54,100 @@ def _resolve_tls_verify() -> bool:
         )
         return False
     return True
+
+
+def _build_tls_verify() -> bool | ssl.SSLContext:
+    """Build httpx ``verify`` value honoring ``SSL_CERT_FILE`` / ``SSL_CERT_DIR``.
+
+    Keeps ``trust_env=False`` on ``httpx.AsyncClient`` (so ambient proxy vars cannot
+    redirect outbound LLM calls) while still honoring explicit OS CA bundle configuration
+    with ``CERT_REQUIRED`` and ``check_hostname=True``. Fails closed on invalid paths.
+    """
+    if not _resolve_tls_verify():
+        return False
+    raw_cafile = os.environ.get("SSL_CERT_FILE", "").strip()
+    raw_capath = os.environ.get("SSL_CERT_DIR", "").strip()
+    if not raw_cafile and not raw_capath:
+        return True
+    if raw_cafile and not os.path.isfile(raw_cafile):
+        raise LLMError(
+            f"Configured SSL_CERT_FILE does not exist or is not a file: {raw_cafile!r}",
+            status_code=502,
+            retryable=False,
+            error_type="tls_config_error",
+        )
+    if raw_capath and not os.path.isdir(raw_capath):
+        raise LLMError(
+            f"Configured SSL_CERT_DIR does not exist or is not a directory: {raw_capath!r}",
+            status_code=502,
+            retryable=False,
+            error_type="tls_config_error",
+        )
+    try:
+        ctx = ssl.create_default_context(
+            cafile=raw_cafile or None,
+            capath=raw_capath or None,
+        )
+    except (ssl.SSLError, OSError) as exc:
+        raise LLMError(
+            f"Failed to load TLS CA configuration: {exc}",
+            status_code=502,
+            retryable=False,
+            error_type="tls_config_error",
+        ) from exc
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+_RETRY_AFTER_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _parse_retry_after(header_value: str | None, *, now: float | None = None) -> float | None:
+    """Parse HTTP ``Retry-After`` (delta-seconds or HTTP-date), clamped to ``[0.0, 60.0]``."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    if _RETRY_AFTER_NUM_RE.fullmatch(raw):
+        try:
+            seconds = float(raw)
+        except ValueError:
+            return None
+        if not math.isfinite(seconds) or seconds < 0.0:
+            return None
+        return 0.0 if seconds == 0.0 else min(seconds, _MAX_RETRY_AFTER_S)
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        ref = time.time() if now is None else now
+        delta = dt.timestamp() - ref
+        if not math.isfinite(delta):
+            return None
+        return min(max(0.0, delta), _MAX_RETRY_AFTER_S)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    *,
+    status_code: int | None = None,
+    retry_after_s: float | None = None,
+) -> float:
+    """Compute bounded retry delay honoring ``Retry-After`` or jittered exponential backoff."""
+    if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s >= 0.0:
+        return min(retry_after_s, _MAX_RETRY_AFTER_S)
+    base = _RETRY_429_BASE_DELAY_S if status_code == 429 else _RETRY_BASE_DELAY_S
+    exp = min(base * (2 ** max(0, attempt - 1)), _RETRY_MAX_BACKOFF_S)
+    if exp >= _RETRY_MAX_BACKOFF_S:
+        # Downward jitter at the cap avoids synchronized retries across clients.
+        return exp * (0.75 + 0.25 * random.random())
+    return min(exp * (1.0 + 0.25 * random.random()), _RETRY_MAX_BACKOFF_S)
 
 
 def _parse_json_args(raw: str) -> dict[str, Any]:
@@ -92,7 +196,7 @@ class BaseLLMProvider:
             self._client = httpx.AsyncClient(
                 timeout=timeout,
                 trust_env=False,
-                verify=_resolve_tls_verify(),
+                verify=_build_tls_verify(),
                 transport=self._transport,
                 follow_redirects=False,
             )
@@ -206,11 +310,17 @@ class OpenAICompatProvider(BaseLLMProvider):
                     if resp.status_code >= 400:
                         raw_err = await _read_error_preview(resp, self._api_key)
                         retryable = resp.status_code in _RETRYABLE_STATUS
+                        retry_after_s = (
+                            _parse_retry_after(resp.headers.get("retry-after"))
+                            if retryable
+                            else None
+                        )
                         raise LLMError(
                             f"OpenAI-compat HTTP {resp.status_code}: {raw_err}",
                             status_code=resp.status_code,
                             retryable=retryable,
                             error_type=f"http_{resp.status_code}",
+                            retry_after_s=retry_after_s,
                         )
 
                     async for line in resp.aiter_lines():
@@ -263,13 +373,19 @@ class OpenAICompatProvider(BaseLLMProvider):
             except LLMError as exc:
                 if exc.retryable and not emitted_any_token and attempt < self.config.max_retries:
                     attempt += 1
-                    await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+                    await asyncio.sleep(
+                        _compute_retry_delay(
+                            attempt,
+                            status_code=exc.status_code,
+                            retry_after_s=exc.retry_after_s,
+                        )
+                    )
                     continue
                 raise
             except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
                 if not emitted_any_token and attempt < self.config.max_retries:
                     attempt += 1
-                    await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+                    await asyncio.sleep(_compute_retry_delay(attempt))
                     continue
                 raise LLMError(
                     f"OpenAI-compat transport error: {exc}",
@@ -418,11 +534,18 @@ class AnthropicProvider(BaseLLMProvider):
                 async with client.stream("POST", url, headers=headers, json=body) as resp:
                     if resp.status_code >= 400:
                         raw_err = await _read_error_preview(resp, self._api_key)
+                        retryable = resp.status_code in _RETRYABLE_STATUS
+                        retry_after_s = (
+                            _parse_retry_after(resp.headers.get("retry-after"))
+                            if retryable
+                            else None
+                        )
                         raise LLMError(
                             f"Anthropic HTTP {resp.status_code}: {raw_err}",
                             status_code=resp.status_code,
-                            retryable=resp.status_code in _RETRYABLE_STATUS,
+                            retryable=retryable,
                             error_type=f"http_{resp.status_code}",
+                            retry_after_s=retry_after_s,
                         )
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -488,13 +611,19 @@ class AnthropicProvider(BaseLLMProvider):
             except LLMError as exc:
                 if exc.retryable and not emitted_any_token and attempt < self.config.max_retries:
                     attempt += 1
-                    await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+                    await asyncio.sleep(
+                        _compute_retry_delay(
+                            attempt,
+                            status_code=exc.status_code,
+                            retry_after_s=exc.retry_after_s,
+                        )
+                    )
                     continue
                 raise
             except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
                 if not emitted_any_token and attempt < self.config.max_retries:
                     attempt += 1
-                    await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+                    await asyncio.sleep(_compute_retry_delay(attempt))
                     continue
                 raise LLMError(
                     f"Anthropic transport error: {exc}",
