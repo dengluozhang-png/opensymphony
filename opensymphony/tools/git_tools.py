@@ -43,6 +43,7 @@ _GIT_HARD_CONFIG_ARGS = (
     "-c", "filter.lfs.process=",
     "-c", "filter.lfs.clean=",
     "-c", "protocol.file.allow=never",
+    "-c", "log.showSignature=false",
 )
 
 # Config keys in .git/config (or .git/config.worktree) that could execute code or escape workspace.
@@ -63,6 +64,7 @@ _GIT_NO_SYMLINK_SUBPATHS = (
     "config.worktree",
     "HEAD",
     "index",
+    "packed-refs",
     "objects",
     "refs",
     "info",

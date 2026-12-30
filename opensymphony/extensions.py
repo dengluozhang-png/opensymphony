@@ -399,6 +399,7 @@ class MemoryRecallProvider(Protocol):
         text: str,
         principal_id: str,
         parent_session_id: str | None = None,
+        workspace_root: str | None = None,
     ) -> str | None: ...
 
     async def recall_advisory(
@@ -407,6 +408,7 @@ class MemoryRecallProvider(Protocol):
         *,
         top_k: int = 5,
         min_confidence: float = 0.0,
+        workspace_root: str | None = None,
     ) -> list[MemoryRecallItem]: ...
 
 
@@ -543,6 +545,47 @@ def format_advisory_recall_block(
     )
 
 
+def provider_supports_workspace_scope(provider: Any) -> bool:
+    """Return True only when a recall provider explicitly opts in AND accepts ``workspace_root``.
+
+    Requires ``supports_workspace_scope is True`` AND a named ``workspace_root`` parameter on
+    ``recall_advisory`` (never guesses from parameter names alone or bare ``**kwargs``).
+    """
+    if provider is None or getattr(provider, "supports_workspace_scope", False) is not True:
+        return False
+    import inspect
+
+    fn = getattr(provider, "recall_advisory", None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("workspace_root")
+    return param is not None and param.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+
+
+def _provider_store_accepts_workspace_root(provider: Any) -> bool:
+    import inspect
+
+    fn = getattr(provider, "store_clean_summary", None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("workspace_root")
+    return param is not None and param.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+
+
 async def safe_store_clean_summary(
     provider: MemoryRecallProvider | None,
     *,
@@ -550,19 +593,23 @@ async def safe_store_clean_summary(
     text: str,
     principal_id: str,
     parent_session_id: str | None = None,
+    workspace_root: str | None = None,
     timeout_s: float = ADVISORY_RECALL_TIMEOUT_S,
 ) -> tuple[bool, str | None]:
     """Fail-soft wrapper to persist a ``handoff_clean`` summary to an optional provider."""
     if provider is None or not isinstance(text, str) or not text.strip():
         return False, None
+    kwargs: dict[str, Any] = {
+        "session_id": session_id,
+        "text": text,
+        "principal_id": principal_id,
+        "parent_session_id": parent_session_id,
+    }
+    if workspace_root is not None and _provider_store_accepts_workspace_root(provider):
+        kwargs["workspace_root"] = workspace_root
     try:
         doc_id = await asyncio.wait_for(
-            provider.store_clean_summary(
-                session_id=session_id,
-                text=text,
-                principal_id=principal_id,
-                parent_session_id=parent_session_id,
-            ),
+            provider.store_clean_summary(**kwargs),
             timeout=timeout_s,
         )
         return True, str(doc_id) if doc_id is not None else None
@@ -576,9 +623,10 @@ async def safe_recall_advisory(
     *,
     top_k: int = 5,
     min_confidence: float = 0.0,
+    workspace_root: str | None = None,
     timeout_s: float = ADVISORY_RECALL_TIMEOUT_S,
 ) -> list[MemoryRecallItem]:
-    """Fail-soft bounded advisory recall (returns ``[]`` on invalid inputs, timeout, or error)."""
+    """Fail-soft bounded advisory recall (fails closed to ``[]`` if scoped without provider support)."""
     import math
 
     if provider is None or not isinstance(query, str) or not query.strip():
@@ -591,11 +639,20 @@ async def safe_recall_advisory(
         or not math.isfinite(min_confidence)
     ):
         return []
-    capped_k = min(top_k, MAX_ADVISORY_RECALL_ITEMS)
-    clamped_conf = max(0.0, min(1.0, float(min_confidence)))
+    call_kwargs: dict[str, Any] = {
+        "top_k": min(top_k, MAX_ADVISORY_RECALL_ITEMS),
+        "min_confidence": max(0.0, min(1.0, float(min_confidence))),
+    }
+    if workspace_root is not None:
+        if not isinstance(workspace_root, str) or not workspace_root.strip():
+            return []
+        if not provider_supports_workspace_scope(provider):
+            return []
+        call_kwargs["workspace_root"] = workspace_root
+    capped_k = call_kwargs["top_k"]
     try:
         raw = await asyncio.wait_for(
-            provider.recall_advisory(query, top_k=capped_k, min_confidence=clamped_conf),
+            provider.recall_advisory(query, **call_kwargs),
             timeout=timeout_s,
         )
         if isinstance(raw, (str, bytes, dict)) or not isinstance(raw, Iterable):
@@ -691,6 +748,7 @@ __all__ = [
     "SoftLintHook",
     "build_advisory_recall_query",
     "format_advisory_recall_block",
+    "provider_supports_workspace_scope",
     "resolve_method_cards_context",
     "run_soft_lint_hooks",
     "safe_recall_advisory",
