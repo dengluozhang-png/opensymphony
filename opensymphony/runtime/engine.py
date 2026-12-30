@@ -37,6 +37,7 @@ from ..extensions import (
     SoftLintHook,
     build_advisory_recall_query,
     format_advisory_recall_block,
+    provider_supports_workspace_scope,
     resolve_method_cards_context,
     run_soft_lint_hooks,
     safe_recall_advisory,
@@ -302,14 +303,17 @@ class SymphonyEngine:
     ) -> tuple[str, list[dict[str, Any]]]:
         row = await self.storage.read(
             lambda c: c.execute(
-                "SELECT run_id, tool_name, risk_level, tainted, taint_ids_json "
-                "FROM approvals WHERE id=?",
+                "SELECT a.run_id, a.tool_name, a.risk_level, a.tainted, a.taint_ids_json, "
+                "s.workspace_root FROM approvals a "
+                "JOIN runs r ON r.id = a.run_id "
+                "JOIN sessions s ON s.id = r.session_id WHERE a.id=?",
                 (approval_id,),
             ).fetchone()
         )
         if row is None:
             return "block", [{"severity": "high", "message": "approval record missing"}]
         run_id = row["run_id"]
+        ws_root = str(row["workspace_root"] or "")
         shield_wid = f"shield_{uuid.uuid4().hex[:8]}"
         sanitized_params = self.storage.redactor.sanitize_value(params)
         artifact = canonical_json(
@@ -333,13 +337,21 @@ class SymphonyEngine:
                 sanitized_params,
                 redact_fn=self.storage.redactor.redact_text,
             )
-            recalled = await safe_recall_advisory(
-                self.memory_recall_provider,
-                query,
-                top_k=self.config.extensions.advisory_recall_top_k,
-                min_confidence=self.config.extensions.advisory_recall_min_confidence,
-                timeout_s=2.0,
+            multi_tenant = bool(self.config.server.auth_keys) or (
+                len(self.config.workspace.allowed_roots) > 1
             )
+            supports_scope = provider_supports_workspace_scope(self.memory_recall_provider)
+            if ws_root and (supports_scope or not multi_tenant):
+                recalled = await safe_recall_advisory(
+                    self.memory_recall_provider,
+                    query,
+                    top_k=self.config.extensions.advisory_recall_top_k,
+                    min_confidence=self.config.extensions.advisory_recall_min_confidence,
+                    workspace_root=ws_root if (supports_scope or multi_tenant) else None,
+                    timeout_s=2.0,
+                )
+            else:
+                recalled = []
             if recalled:
                 redacted_items = [
                     MemoryRecallItem(
@@ -615,6 +627,7 @@ class SymphonyEngine:
                 text=redacted_summary,
                 principal_id=principal.id,
                 parent_session_id=session_id,
+                workspace_root=parent["workspace_root"],
             )
         return await self.get_session(new_sid)
 
@@ -1347,6 +1360,7 @@ class SymphonyEngine:
         *,
         top_k: int = 5,
         min_confidence: float = 0.0,
+        workspace_root: str | None = None,
         timeout_s: float = 3.0,
         max_item_bytes: int = MAX_ADVISORY_RECALL_BYTES,
     ) -> list[dict[str, Any]]:
@@ -1356,6 +1370,7 @@ class SymphonyEngine:
             query,
             top_k=top_k,
             min_confidence=min_confidence,
+            workspace_root=workspace_root,
             timeout_s=timeout_s,
         )
         return [
@@ -1443,10 +1458,12 @@ class SymphonyEngine:
                     "advisory_memory": [],
                 }
             )
-        # Skip global unscoped Hippo recall for workspace-scoped principals to prevent cross-workspace leaks.
+        supports_scope = provider_supports_workspace_scope(self.memory_recall_provider)
+        # Allow workspace-scoped principals to receive advisory_memory ONLY when the provider
+        # explicitly enforces workspace_root isolation; legacy unscoped providers remain blocked.
         if (
             out
-            and not allowed_workspaces
+            and (not allowed_workspaces or supports_scope)
             and self.memory_recall_provider is not None
             and self.config.extensions.advisory_recall_in_approvals
         ):
@@ -1465,6 +1482,7 @@ class SymphonyEngine:
                     query,
                     top_k=ext_cfg.advisory_recall_top_k,
                     min_confidence=ext_cfg.advisory_recall_min_confidence,
+                    workspace_root=item["workspace_root"] if supports_scope else None,
                     timeout_s=1.5,
                     max_item_bytes=1024,
                 )
