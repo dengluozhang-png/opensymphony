@@ -185,11 +185,37 @@ class StdioMCPClient:
             p = Path(cmd)
             if not p.is_file():
                 raise MCPError(f"MCP executable not found: {cmd!r}")
-            return str(p)
-        resolved = shutil.which(cmd)
-        if not resolved:
-            raise MCPError(f"MCP executable not found on PATH: {cmd!r}")
-        return resolved
+            return str(p.resolve())
+        raw_path = os.environ.get("PATH", "")
+        try:
+            cwd_resolved = Path.cwd().resolve()
+        except OSError:
+            cwd_resolved = None
+        if sys.platform == "win32":
+            pathext = [e for e in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";") if e]
+            names = [cmd] if Path(cmd).suffix else [f"{cmd}{ext}" for ext in pathext]
+        else:
+            names = [cmd]
+        for raw_dir in raw_path.split(os.pathsep):
+            if not raw_dir:
+                continue
+            dir_path = Path(raw_dir)
+            if not dir_path.is_absolute():
+                continue
+            try:
+                dir_resolved = dir_path.resolve()
+            except OSError:
+                continue
+            if cwd_resolved is not None and dir_resolved == cwd_resolved:
+                continue
+            for candidate_name in names:
+                cand = dir_resolved / candidate_name
+                try:
+                    if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+                        return str(cand)
+                except OSError:
+                    continue
+        raise MCPError(f"MCP executable not found on absolute PATH (outside CWD): {cmd!r}")
 
     async def start(self) -> list[dict[str, Any]]:
         """Spawn the MCP subprocess, complete initialize handshake, and list raw tools."""

@@ -711,6 +711,49 @@ async def test_live_reauthorization_blocks_drift_and_records_principal(tmp_path:
             is None
         )
 
+        # P0 SHIELD_THEN_ASK with late taint arriving after approval MUST require reapproval.
+        err_p0_late = await gate._check_live_reauthorization(
+            inv=inv,
+            run_state=rs,
+            side_effect="local_write",
+            effective_risk="P0",
+            target_url=None,
+            had_shield_approval=True,
+            decision_used="approved",
+            primary_rel_path="pyproject.toml",
+            approved_taint_ids=frozenset(),
+        )
+        assert err_p0_late == "late_taint_after_approval_requires_reapproval"
+
+        # P0 SHIELD_THEN_ASK with matching approved taint snapshot remains allowed.
+        assert (
+            await gate._check_live_reauthorization(
+                inv=inv,
+                run_state=rs,
+                side_effect="local_write",
+                effective_risk="P0",
+                target_url=None,
+                had_shield_approval=True,
+                decision_used="approved",
+                primary_rel_path="pyproject.toml",
+                approved_taint_ids=frozenset({"late_taint_1"}),
+            )
+            is None
+        )
+
+        # P0 SHIELD_THEN_ASK with scoped_approved MUST fail closed.
+        err_p0_scope = await gate._check_live_reauthorization(
+            inv=inv,
+            run_state=rs,
+            side_effect="local_write",
+            effective_risk="P0",
+            target_url=None,
+            had_shield_approval=True,
+            decision_used="scoped_approved",
+            primary_rel_path="pyproject.toml",
+        )
+        assert err_p0_scope == "run_scope_revoked_requires_approval"
+
         # scoped_approved without an active run scope -> MUST block!
         err_scope = await gate._check_live_reauthorization(
             inv=inv,

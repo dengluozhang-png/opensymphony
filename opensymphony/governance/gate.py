@@ -273,7 +273,7 @@ class ExecutionGate:
             return f"policy_downgraded_to_deny(mode={live_mode},tainted={bool(latest_taints)})"
         if rechecked == "SHIELD_THEN_ASK" and not had_shield_approval:
             return "late_taint_requires_shield_approval"
-        if rechecked == "ASK":
+        if rechecked in ("ASK", "SHIELD_THEN_ASK"):
             if decision_used == "approved":
                 if not latest_taints.issubset(approved_taint_ids):
                     return "late_taint_after_approval_requires_reapproval"

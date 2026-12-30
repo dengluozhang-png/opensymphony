@@ -339,7 +339,6 @@ async def test_git_readonly_blocks_custom_filter_rce(tmp_path: Path, filter_key:
     assert not marker.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell scripts")
 async def test_git_readonly_blocks_include_path_and_core_worktree(tmp_path: Path):
     ws = tmp_path / "repo"
     _init_repo(ws)
@@ -523,3 +522,37 @@ async def test_git_readonly_execution_gate_trust_and_taint_tracking(tmp_path: Pa
         assert len(rs_u.tainted_ids) >= 1
     finally:
         await storage_u.stop()
+
+
+def test_resolve_git_binary_ignores_cwd_and_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from opensymphony.tools import git_tools
+
+    evil_cwd = tmp_path / "evil_cwd"
+    evil_ws = tmp_path / "evil_ws"
+    evil_cwd.mkdir()
+    evil_ws.mkdir()
+    bin_name = "git.exe" if sys.platform == "win32" else "git"
+    for d in (evil_cwd, evil_ws):
+        fake = d / bin_name
+        fake.write_bytes(b"#!/bin/sh\nexit 1\n")
+        if sys.platform != "win32":
+            os.chmod(fake, 0o755)
+
+    monkeypatch.chdir(evil_cwd)
+    monkeypatch.setenv("PATH", f"{evil_cwd}{os.pathsep}{evil_ws}{os.pathsep}.{os.pathsep}{os.environ.get('PATH', '')}")
+    old_bin, old_flag = git_tools._CACHED_GIT_BIN, git_tools._GIT_BIN_RESOLVED
+    try:
+        resolved = git_tools._resolve_git_binary(workspace_root=evil_ws, refresh=True)
+        assert resolved is not None
+        p = Path(resolved).resolve()
+        assert p.is_absolute()
+        assert p.parent != evil_cwd.resolve()
+        assert p.parent != evil_ws.resolve()
+        # Only evil dirs in PATH -> must return None (fail-closed)
+        monkeypatch.setenv("PATH", f"{evil_cwd}{os.pathsep}{evil_ws}{os.pathsep}.")
+        assert git_tools._resolve_git_binary(workspace_root=evil_ws, refresh=True) is None
+    finally:
+        git_tools._CACHED_GIT_BIN = old_bin
+        git_tools._GIT_BIN_RESOLVED = old_flag

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import signal
 import stat
 import subprocess
@@ -77,14 +76,79 @@ _GIT_FORBIDDEN_SUBPATHS = (
 )
 
 
-def _resolve_git_binary() -> str | None:
-    """Resolve git executable from PATH; reject Windows batch/script shims."""
-    git_bin = shutil.which("git")
-    if not git_bin:
+_CACHED_GIT_BIN: str | None = None
+_GIT_BIN_RESOLVED = False
+
+
+def _is_inside_dir(candidate: Path, parent: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_absolute_path_binary(
+    name: str,
+    *,
+    forbidden_roots: tuple[Path, ...] = (),
+) -> str | None:
+    """Resolve ``name`` strictly from absolute PATH directories (never CWD or forbidden roots)."""
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
         return None
-    if sys.platform == "win32" and Path(git_bin).suffix.lower() in _WINDOWS_SHIM_EXTS:
+    try:
+        cwd_resolved = Path.cwd().resolve()
+    except OSError:
+        cwd_resolved = None
+
+    exts = (".exe",) if sys.platform == "win32" else ("",)
+    names = [name] if (sys.platform != "win32" or name.lower().endswith(".exe")) else [f"{name}{e}" for e in exts]
+    if sys.platform == "win32":
+        # Reject .bat/.cmd/.ps1 shims implicitly by checking only .exe when bare name given.
+        if Path(name).suffix.lower() in _WINDOWS_SHIM_EXTS:
+            return None
+
+    for raw_dir in raw_path.split(os.pathsep):
+        if not raw_dir:
+            continue
+        dir_path = Path(raw_dir)
+        if not dir_path.is_absolute():
+            continue
+        try:
+            dir_resolved = dir_path.resolve()
+        except OSError:
+            continue
+        if cwd_resolved is not None and dir_resolved == cwd_resolved:
+            continue
+        if any(_is_inside_dir(dir_resolved, root) for root in forbidden_roots):
+            continue
+        for candidate_name in names:
+            cand = dir_resolved / candidate_name
+            try:
+                if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+                    if cand.is_absolute() and not any(_is_inside_dir(cand, root) for root in forbidden_roots):
+                        return str(cand)
+            except OSError:
+                continue
+    return None
+
+
+def _resolve_git_binary(*, workspace_root: Path | None = None, refresh: bool = False) -> str | None:
+    """Resolve and cache an absolute git executable outside CWD and workspace_root."""
+    global _CACHED_GIT_BIN, _GIT_BIN_RESOLVED
+    if refresh or not _GIT_BIN_RESOLVED:
+        roots = (workspace_root,) if workspace_root is not None else ()
+        _CACHED_GIT_BIN = _resolve_absolute_path_binary("git", forbidden_roots=roots)
+        _GIT_BIN_RESOLVED = True
+    if _CACHED_GIT_BIN is None:
         return None
-    return git_bin
+    git_path = Path(_CACHED_GIT_BIN)
+    if not git_path.is_absolute():
+        return None
+    if workspace_root is not None and _is_inside_dir(git_path, workspace_root):
+        return None
+    return _CACHED_GIT_BIN
 
 
 def _build_isolated_git_env(isolated_tmp: Path, workspace_root: Path) -> dict[str, str]:
@@ -519,7 +583,7 @@ class GitReadOnlyTool(BaseTool):
         if safe_paths is None:
             return ToolResult(status="guard_triggered", error=path_err)
 
-        git_bin = _resolve_git_binary()
+        git_bin = _resolve_git_binary(workspace_root=workspace_root)
         if git_bin is None:
             return ToolResult(status="error", error="git executable not found (or rejected shim)")
 
