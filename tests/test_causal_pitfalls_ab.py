@@ -230,3 +230,78 @@ def test_empty_worker_reply_fails_closed_without_judging(
     assert "empty worker reply" in outcome.error
     assert calls == ["fake-worker"]
 
+
+def test_resume_reuses_cached_worker_reply_without_recalling_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
+    ckpt = tmp_path / "resume.jsonl"
+    prior_outcome = cp.CaseOutcome(
+        case_id=cases[0].case_id,
+        challenge=cases[0].challenge,
+        difficulty=cases[0].difficulty,
+        dataset_name=cases[0].dataset_name,
+        num_criteria=3,
+        rubric_max_score=4,
+        api_error=True,
+        error="429 judge failure",
+        worker_prompt_tokens=200,
+        worker_completion_tokens=400,
+        worker_reply="Saved causal analysis text from prior worker call.",
+    )
+    ckpt.write_text(
+        json.dumps({"arm": "bare", "outcome": prior_outcome.__dict__}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("EVAL_API_KEY", "dummy-w")
+    monkeypatch.setenv("EVAL_JUDGE_KEY", "dummy-j")
+    calls: list[str] = []
+
+    def fake_call(**kwargs: object) -> tuple[str, int, int, int]:
+        calls.append(str(kwargs.get("model")))
+        return '{"scores": [1, 1, 1]}', 50, 0, 10
+
+    monkeypatch.setattr(cp, "_call_chat_completion", fake_call)
+    out_path = tmp_path / "out.json"
+    rc = cp.main(
+        [
+            "--mode",
+            "live",
+            "--data-dir",
+            str(ds_root),
+            "--difficulty",
+            "very_hard",
+            "--arms",
+            "bare",
+            "--model",
+            "fake-worker",
+            "--judge-model",
+            "fake-judge",
+            "--checkpoint",
+            str(ckpt),
+            "--format",
+            "json",
+            "--out",
+            str(out_path),
+        ]
+    )
+    assert rc == 0
+    assert calls == ["fake-judge"]
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    trial = payload["trials"]["bare"][0]
+    assert trial["normalized_score"] == 1.0
+    assert "worker_reply" not in trial
+    assert trial["worker_completion_tokens"] == 400
+
+
+def test_per_challenge_sampling_selects_balanced_subset(tmp_path: Path) -> None:
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(
+        data_dir=ds_root, difficulty="all", per_challenge=3
+    )
+    assert len(cases) == 3
+    assert len({c.difficulty for c in cases}) == 3
+
+

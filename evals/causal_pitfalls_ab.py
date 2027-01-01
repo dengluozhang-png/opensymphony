@@ -175,6 +175,7 @@ class CaseOutcome:
     judge_cached_tokens: int = 0
     judge_completion_tokens: int = 0
     latency_s: float = 0.0
+    worker_reply: str = ""
 
 
 @dataclass
@@ -268,6 +269,7 @@ def load_causal_pitfalls_cases(
     difficulty: DifficultyFilter = "stratified",
     challenges: Sequence[str] | None = None,
     max_cases: int | None = None,
+    per_challenge: int | None = None,
     preview_rows: int = 12,
 ) -> tuple[list[CausalPitfallCase], list[str]]:
     """Load CausalPitfalls cases, returning `(cases, skipped_notes)`."""
@@ -364,6 +366,19 @@ def load_causal_pitfalls_cases(
         for u in unmatched_csvs:
             skipped.append(f"{ch_name}/{u}.csv: no matching answer_key entry (skipped)")
 
+    if per_challenge is not None and per_challenge > 0:
+        grouped: dict[str, list[CausalPitfallCase]] = {}
+        for c in cases:
+            grouped.setdefault(c.challenge, []).append(c)
+        selected: list[CausalPitfallCase] = []
+        for ch_idx, ch_name in enumerate(sorted(grouped)):
+            items = grouped[ch_name]
+            n_items = len(items)
+            take = min(per_challenge, n_items)
+            offset = ch_idx % n_items
+            picks = [items[(offset + j) % n_items] for j in range(take)]
+            selected.extend(picks)
+        cases = selected
     if max_cases is not None:
         cases = cases[:max_cases]
     return cases, skipped
@@ -806,6 +821,7 @@ def run_single_case(
     secrets: Sequence[str],
     worker_max_tokens: int = 4096,
     disable_thinking: bool = False,
+    cached_worker: CaseOutcome | None = None,
 ) -> CaseOutcome:
     t0 = time.monotonic()
     outcome = CaseOutcome(
@@ -837,57 +853,77 @@ def run_single_case(
             return outcome
 
     try:
-        sys_prompt = build_arm_system_prompt(arm)
-        worker_extra = {"thinking": {"type": "disabled"}} if disable_thinking else None
-        if protocol == "direct":
-            user_prompt = build_direct_user_prompt(case, preview_rows=preview_rows)
-            reply, pt, cached, ct = _call_chat_completion(
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                system_prompt=sys_prompt,
-                user_prompt=user_prompt,
-                max_tokens=worker_max_tokens,
-                extra_body=worker_extra,
-            )
-            outcome.worker_prompt_tokens += pt
-            outcome.worker_cached_tokens += cached
-            outcome.worker_completion_tokens += ct
+        new_worker_cost = 0.0
+        if cached_worker is not None and cached_worker.worker_reply.strip():
+            reply = cached_worker.worker_reply
+            outcome.worker_reply = reply
+            outcome.code_exec_failed = cached_worker.code_exec_failed
+            outcome.worker_prompt_tokens = cached_worker.worker_prompt_tokens
+            outcome.worker_cached_tokens = cached_worker.worker_cached_tokens
+            outcome.worker_completion_tokens = cached_worker.worker_completion_tokens
         else:
-            cg_prompt = build_codegen_user_prompt(case, preview_rows=min(preview_rows, 5))
-            code_reply, pt1, c1, ct1 = _call_chat_completion(
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                system_prompt=sys_prompt,
-                user_prompt=cg_prompt,
-                max_tokens=worker_max_tokens,
-                extra_body=worker_extra,
-            )
-            outcome.worker_prompt_tokens += pt1
-            outcome.worker_cached_tokens += c1
-            outcome.worker_completion_tokens += ct1
-            if not code_reply.strip():
-                raise RuntimeError("empty worker code reply (possible reasoning truncation)")
-            code_text = extract_python_code(code_reply)
-            ok, exec_out, exec_err = run_isolated_python(code_text, case.csv_path)
-            outcome.code_exec_failed = not ok
-            interp_prompt = build_interpret_user_prompt(case, code_text, exec_out, exec_err, ok)
-            reply, pt2, c2, ct2 = _call_chat_completion(
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                system_prompt=sys_prompt,
-                user_prompt=interp_prompt,
-                max_tokens=worker_max_tokens,
-                extra_body=worker_extra,
-            )
-            outcome.worker_prompt_tokens += pt2
-            outcome.worker_cached_tokens += c2
-            outcome.worker_completion_tokens += ct2
+            sys_prompt = build_arm_system_prompt(arm)
+            worker_extra = {"thinking": {"type": "disabled"}} if disable_thinking else None
+            if protocol == "direct":
+                user_prompt = build_direct_user_prompt(case, preview_rows=preview_rows)
+                reply, pt, cached, ct = _call_chat_completion(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    system_prompt=sys_prompt,
+                    user_prompt=user_prompt,
+                    max_tokens=worker_max_tokens,
+                    extra_body=worker_extra,
+                )
+                outcome.worker_prompt_tokens += pt
+                outcome.worker_cached_tokens += cached
+                outcome.worker_completion_tokens += ct
+            else:
+                cg_prompt = build_codegen_user_prompt(case, preview_rows=min(preview_rows, 5))
+                code_reply, pt1, c1, ct1 = _call_chat_completion(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    system_prompt=sys_prompt,
+                    user_prompt=cg_prompt,
+                    max_tokens=worker_max_tokens,
+                    extra_body=worker_extra,
+                )
+                outcome.worker_prompt_tokens += pt1
+                outcome.worker_cached_tokens += c1
+                outcome.worker_completion_tokens += ct1
+                if not code_reply.strip():
+                    raise RuntimeError("empty worker code reply (possible reasoning truncation)")
+                code_text = extract_python_code(code_reply)
+                ok, exec_out, exec_err = run_isolated_python(code_text, case.csv_path)
+                outcome.code_exec_failed = not ok
+                interp_prompt = build_interpret_user_prompt(case, code_text, exec_out, exec_err, ok)
+                reply, pt2, c2, ct2 = _call_chat_completion(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    system_prompt=sys_prompt,
+                    user_prompt=interp_prompt,
+                    max_tokens=worker_max_tokens,
+                    extra_body=worker_extra,
+                )
+                outcome.worker_prompt_tokens += pt2
+                outcome.worker_cached_tokens += c2
+                outcome.worker_completion_tokens += ct2
 
-        if not reply.strip():
-            raise RuntimeError("empty worker reply (possible reasoning truncation)")
+            new_worker_cost = _estimate_cost(
+                outcome.worker_prompt_tokens,
+                outcome.worker_cached_tokens,
+                outcome.worker_completion_tokens,
+                price_in,
+                price_out,
+            )
+            with spend_lock:
+                spent_usd[0] += new_worker_cost
+
+            if not reply.strip():
+                raise RuntimeError("empty worker reply (possible reasoning truncation)")
+            outcome.worker_reply = _redact_secrets(reply, secrets)
 
         judge_user = (
             "CRITERIA:\n"
@@ -909,13 +945,7 @@ def run_single_case(
         outcome.judge_completion_tokens += jct
 
         with spend_lock:
-            spent_usd[0] += _estimate_cost(
-                outcome.worker_prompt_tokens,
-                outcome.worker_cached_tokens,
-                outcome.worker_completion_tokens,
-                price_in,
-                price_out,
-            ) + _estimate_cost(jpt, jcached, jct, judge_price_in, judge_price_out)
+            spent_usd[0] += _estimate_cost(jpt, jcached, jct, judge_price_in, judge_price_out)
 
         parsed = parse_rubric_scores(j_reply, expected_len=len(case.rubric_criteria))
         if parsed is None:
@@ -995,6 +1025,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--judge-api-key-env", default="EVAL_JUDGE_KEY")
     parser.add_argument("--judge-price-in", type=float, default=2.50)
     parser.add_argument("--judge-price-out", type=float, default=10.00)
+    parser.add_argument("--per-challenge", type=int, default=None, help="Balanced rotated sample size per challenge")
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--max-budget-usd", type=float, default=2.00)
@@ -1025,13 +1056,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         difficulty=args.difficulty,
         challenges=challenges,
         max_cases=args.max_cases,
+        per_challenge=args.per_challenge,
         preview_rows=args.preview_rows,
     )
     if not cases:
         raise RuntimeError(f"No CausalPitfalls cases loaded from {args.data_dir}")
 
-    # Load existing valid outcomes from JSONL checkpoint if resuming.
+    # Load existing valid outcomes and reusable worker replies from JSONL checkpoint.
     cached_outcomes: dict[tuple[str, str], CaseOutcome] = {}
+    cached_workers: dict[tuple[str, str], CaseOutcome] = {}
+    seen_worker_spend: set[tuple[str, str]] = set()
     spent_init = 0.0
     if args.checkpoint is not None and args.checkpoint.is_file():
         for line in args.checkpoint.read_text(encoding="utf-8").splitlines():
@@ -1042,18 +1076,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arm_k = str(rec["arm"])
                 raw_o = dict(rec["outcome"])
                 raw_o["scores"] = tuple(raw_o.get("scores", ()))
+                raw_o.setdefault("worker_reply", "")
                 out_obj = CaseOutcome(**raw_o)
             except (json.JSONDecodeError, KeyError, TypeError):
                 continue
+            key = (arm_k, out_obj.case_id)
             if not (out_obj.api_error or out_obj.judge_schema_error or out_obj.budget_skipped):
-                cached_outcomes[(arm_k, out_obj.case_id)] = out_obj
+                cached_outcomes[key] = out_obj
+            if out_obj.worker_reply.strip():
+                cached_workers[key] = out_obj
+            # Avoid double-counting copied worker tokens across judge-only retries.
+            if key not in seen_worker_spend and (
+                out_obj.worker_prompt_tokens or out_obj.worker_completion_tokens
+            ):
+                seen_worker_spend.add(key)
+                spent_init += _estimate_cost(
+                    out_obj.worker_prompt_tokens,
+                    out_obj.worker_cached_tokens,
+                    out_obj.worker_completion_tokens,
+                    args.price_in,
+                    args.price_out,
+                )
             spent_init += _estimate_cost(
-                out_obj.worker_prompt_tokens,
-                out_obj.worker_cached_tokens,
-                out_obj.worker_completion_tokens,
-                args.price_in,
-                args.price_out,
-            ) + _estimate_cost(
                 out_obj.judge_prompt_tokens,
                 out_obj.judge_cached_tokens,
                 out_obj.judge_completion_tokens,
@@ -1061,8 +1105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.judge_price_out,
             )
         print(
-            f"[checkpoint] resumed {len(cached_outcomes)} valid outcomes "
-            f"(prior est. spend=${spent_init:.4f})",
+            f"[checkpoint] resumed {len(cached_outcomes)} valid outcomes, "
+            f"{len(cached_workers)} cached worker replies (prior est. spend=${spent_init:.4f})",
             file=sys.stderr,
             flush=True,
         )
@@ -1112,6 +1156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         secrets=secrets,
                         worker_max_tokens=args.max_tokens,
                         disable_thinking=args.disable_thinking,
+                        cached_worker=cached_workers.get((arm, case.case_id)),
                     ): case
                     for case in todo_cases
                 }
@@ -1156,6 +1201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "mode": args.mode,
         "protocol": args.protocol,
         "difficulty": args.difficulty,
+        "per_challenge": args.per_challenge,
         "model": args.model,
         "judge_model": args.judge_model,
         "worker_max_tokens": args.max_tokens,
@@ -1167,7 +1213,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "summaries": summaries,
         "comparisons_vs_bare": comp_bare,
         "comparisons_vs_generic_analyst": comp_generic,
-        "trials": {arm: [o.__dict__ for o in outs] for arm, outs in results_by_arm.items()},
+        "trials": {
+            arm: [{k: v for k, v in o.__dict__.items() if k != "worker_reply"} for o in outs]
+            for arm, outs in results_by_arm.items()
+        },
     }
 
     encoded = json.dumps(report, indent=2, ensure_ascii=False)
