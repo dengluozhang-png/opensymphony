@@ -190,7 +190,7 @@ def test_cli_mock_direct_and_code_assisted(tmp_path: Path) -> None:
         assert "v02_athena_vs_generic_analyst" in payload["comparisons_vs_generic_analyst"]
 
 
-def test_empty_worker_reply_fails_closed_without_judging(
+def test_empty_worker_reply_fails_closed_and_tracks_spend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading
@@ -198,10 +198,94 @@ def test_empty_worker_reply_fails_closed_without_judging(
     ds_root = _write_synthetic_dataset(tmp_path)
     cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
     calls: list[str] = []
+    spent = [0.0]
 
-    def fake_call(**kwargs: object) -> tuple[str, int, int, int]:
+    def fake_call(**kwargs: object) -> tuple[str, int, int, int, str]:
         calls.append(str(kwargs.get("model")))
-        return "", 100, 0, 4096
+        return "", 1000, 0, 4096, "length"
+
+    monkeypatch.setattr(cp, "_call_chat_completion", fake_call)
+    outcome = cp.run_single_case(
+        mode="live",
+        arm="bare",
+        protocol="direct",
+        case=cases[0],
+        pass_threshold=0.8,
+        preview_rows=5,
+        spend_lock=threading.Lock(),
+        spent_usd=spent,
+        max_budget_usd=1.0,
+        model="fake-worker",
+        base_url="https://example.invalid/v1",
+        api_key="dummy-w",
+        price_in=1.0,
+        price_out=2.0,
+        judge_model="fake-judge",
+        judge_base_url="https://example.invalid/v1",
+        judge_api_key="dummy-j",
+        judge_price_in=0.0,
+        judge_price_out=0.0,
+        secrets=[],
+    )
+    assert outcome.api_error is True
+    assert outcome.worker_truncated is True
+    assert "empty worker reply" in outcome.error
+    assert calls == ["fake-worker"]
+    assert spent[0] > 0.0
+
+
+def test_empty_codegen_reply_still_charges_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
+    spent = [0.0]
+
+    def fake_call(**_kwargs: object) -> tuple[str, int, int, int, str]:
+        return "", 500, 0, 1000, "length"
+
+    monkeypatch.setattr(cp, "_call_chat_completion", fake_call)
+    outcome = cp.run_single_case(
+        mode="live",
+        arm="bare",
+        protocol="code_assisted",
+        case=cases[0],
+        pass_threshold=0.8,
+        preview_rows=5,
+        spend_lock=threading.Lock(),
+        spent_usd=spent,
+        max_budget_usd=1.0,
+        model="fake-worker",
+        base_url="https://example.invalid/v1",
+        api_key="dummy-w",
+        price_in=1.0,
+        price_out=2.0,
+        judge_model="fake-judge",
+        judge_base_url="https://example.invalid/v1",
+        judge_api_key="dummy-j",
+        judge_price_in=0.0,
+        judge_price_out=0.0,
+        secrets=[],
+    )
+    assert outcome.api_error is True
+    assert "empty worker code reply" in outcome.error
+    assert spent[0] == pytest.approx((500 * 1.0 + 1000 * 2.0) / 1_000_000.0)
+
+
+def test_non_empty_truncated_reply_is_flagged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
+
+    def fake_call(**kwargs: object) -> tuple[str, int, int, int, str]:
+        if kwargs.get("model") == "fake-worker":
+            return "partial causal analysis", 100, 0, 4096, "length"
+        return '{"scores": [0, 0, 0]}', 50, 0, 10, "stop"
 
     monkeypatch.setattr(cp, "_call_chat_completion", fake_call)
     outcome = cp.run_single_case(
@@ -226,9 +310,11 @@ def test_empty_worker_reply_fails_closed_without_judging(
         judge_price_out=0.0,
         secrets=[],
     )
-    assert outcome.api_error is True
-    assert "empty worker reply" in outcome.error
-    assert calls == ["fake-worker"]
+    assert outcome.worker_truncated is True
+    summary = cp.summarize_arm(
+        "bare", [outcome], price_in=0.3, price_out=1.2, judge_price_in=0.0, judge_price_out=0.0
+    )
+    assert summary.truncated_count == 1
 
 
 def test_resume_reuses_cached_worker_reply_without_recalling_worker(
@@ -259,9 +345,9 @@ def test_resume_reuses_cached_worker_reply_without_recalling_worker(
     monkeypatch.setenv("EVAL_JUDGE_KEY", "dummy-j")
     calls: list[str] = []
 
-    def fake_call(**kwargs: object) -> tuple[str, int, int, int]:
+    def fake_call(**kwargs: object) -> tuple[str, int, int, int, str]:
         calls.append(str(kwargs.get("model")))
-        return '{"scores": [1, 1, 1]}', 50, 0, 10
+        return '{"scores": [1, 1, 1]}', 50, 0, 10, "stop"
 
     monkeypatch.setattr(cp, "_call_chat_completion", fake_call)
     out_path = tmp_path / "out.json"
@@ -294,6 +380,7 @@ def test_resume_reuses_cached_worker_reply_without_recalling_worker(
     assert trial["normalized_score"] == 1.0
     assert "worker_reply" not in trial
     assert trial["worker_completion_tokens"] == 400
+    assert "valid_spend_usd" in payload and "cumulative_spend_usd" in payload
 
 
 def test_per_challenge_sampling_selects_balanced_subset(tmp_path: Path) -> None:
@@ -303,5 +390,43 @@ def test_per_challenge_sampling_selects_balanced_subset(tmp_path: Path) -> None:
     )
     assert len(cases) == 3
     assert len({c.difficulty for c in cases}) == 3
+
+
+def test_extract_python_code_prefers_longest_python_block() -> None:
+    text = (
+        "Example output format:\n```\nx=1\n```\n"
+        "Short helper:\n```py\nprint('hi')\n```\n"
+        "Main script:\n```python\nimport csv\nprint('analysis complete')\n```\n"
+    )
+    assert "analysis complete" in cp.extract_python_code(text)
+
+
+def test_holm_adjust_and_cluster_exec_ok_stats() -> None:
+    assert cp.holm_adjust([0.01, 0.04, 0.20]) == pytest.approx([0.03, 0.08, 0.20])
+
+    def mk(cid: str, ch: str, score: float, *, fail: bool = False) -> cp.CaseOutcome:
+        return cp.CaseOutcome(
+            case_id=cid,
+            challenge=ch,
+            difficulty="medium",
+            dataset_name="d.csv",
+            normalized_score=score,
+            code_exec_failed=fail,
+        )
+
+    res = {
+        "bare": [mk("a1", "ch1", 0.5), mk("a2", "ch1", 0.5), mk("b1", "ch2", 0.5)],
+        "cand": [
+            mk("a1", "ch1", 0.8),
+            mk("a2", "ch1", 0.2, fail=True),
+            mk("b1", "ch2", 0.8),
+        ],
+    }
+    comp = cp.paired_comparisons(res, "bare")["cand_vs_bare"]
+    assert comp["n_clusters"] == 2
+    assert comp["n_both_exec_ok"] == 2
+    assert comp["mean_delta_both_exec_ok"] == pytest.approx(0.3)
+    assert "sign_test_p_holm" in comp and "cluster_sign_test_p_holm" in comp
+
 
 

@@ -82,7 +82,7 @@ DEFAULT_ARMS: tuple[ArmName, ...] = ("bare", "generic_analyst", "v02_athena", "a
 DEFAULT_PASS_THRESHOLD = 0.80
 MAX_CODE_BYTES = 32_768
 MAX_OUTPUT_BYTES = 16_384
-CODE_TIMEOUT_S = 15.0
+CODE_TIMEOUT_S = 30.0
 
 DATASET_FILENAME_ALIASES: dict[tuple[str, str], str] = {
     ("treatment_mediator", "economic_stimulus_interaction"): "economic_stimulus",
@@ -132,7 +132,6 @@ BLIND_JUDGE_SYSTEM = (
 )
 
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{[A-Z][A-Z0-9_]{2,}\}")
-_CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL")
 
 
@@ -164,6 +163,7 @@ class CaseOutcome:
     passed: bool = False
     scores: tuple[int, ...] = ()
     code_exec_failed: bool = False
+    worker_truncated: bool = False
     judge_schema_error: bool = False
     api_error: bool = False
     budget_skipped: bool = False
@@ -188,7 +188,10 @@ class ArmSummary:
     ci95_high: float = 0.0
     pass_rate: float = 0.0
     pass_count: int = 0
+    exec_ok_n: int = 0
+    exec_ok_mean_score: float = 0.0
     code_exec_errors: int = 0
+    truncated_count: int = 0
     judge_schema_errors: int = 0
     api_errors: int = 0
     budget_skipped: int = 0
@@ -468,10 +471,24 @@ def build_interpret_user_prompt(
     )
 
 
+_ANY_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
+
+
 def extract_python_code(text: str) -> str:
-    match = _CODE_FENCE_RE.search(text)
-    if match:
-        return match.group(1).strip()
+    py_blocks: list[str] = []
+    other_blocks: list[str] = []
+    for lang, body in _ANY_FENCE_RE.findall(text):
+        cleaned = body.strip()
+        if not cleaned:
+            continue
+        if lang.lower() in ("python", "py"):
+            py_blocks.append(cleaned)
+        elif not lang:
+            other_blocks.append(cleaned)
+    if py_blocks:
+        return max(py_blocks, key=len)
+    if other_blocks:
+        return max(other_blocks, key=len)
     return text.strip()
 
 
@@ -580,7 +597,7 @@ def _call_chat_completion(
     response_format_json: bool = False,
     extra_body: dict[str, Any] | None = None,
     timeout_s: float = 90.0,
-) -> tuple[str, int, int, int]:
+) -> tuple[str, int, int, int, str]:
     if httpx is None:
         raise RuntimeError("httpx is required for live mode; install with `pip install httpx`")
     url = base_url.rstrip("/") + "/chat/completions"
@@ -611,13 +628,15 @@ def _call_chat_completion(
                 continue
             resp.raise_for_status()
             data = resp.json()
-            content = str(data["choices"][0]["message"]["content"] or "")
+            choice = data["choices"][0]
+            content = str(choice["message"]["content"] or "")
+            finish_reason = str(choice.get("finish_reason") or "")
             usage = data.get("usage") or {}
             pt = int(usage.get("prompt_tokens", 0) or 0)
             ct = int(usage.get("completion_tokens", 0) or 0)
             details = usage.get("prompt_tokens_details") or {}
             cached = int(details.get("cached_tokens", 0) or usage.get("prompt_cache_hit_tokens", 0) or 0)
-            return content, pt, cached, ct
+            return content, pt, cached, ct, finish_reason
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
             last_exc = exc
             if attempt < 2:
@@ -696,6 +715,7 @@ def summarize_arm(
         cases_total=len(outcomes),
         cases_scored=len(scored),
         code_exec_errors=sum(1 for o in outcomes if o.code_exec_failed),
+        truncated_count=sum(1 for o in outcomes if o.worker_truncated),
         judge_schema_errors=sum(1 for o in outcomes if o.judge_schema_error),
         api_errors=sum(1 for o in outcomes if o.api_error),
         budget_skipped=sum(1 for o in outcomes if o.budget_skipped),
@@ -711,6 +731,11 @@ def summarize_arm(
         summary.ci95_high = round(hi, 4)
         summary.pass_count = sum(1 for o in scored if o.passed)
         summary.pass_rate = round(summary.pass_count / len(scored), 4)
+        exec_ok = [o for o in scored if not o.code_exec_failed]
+        summary.exec_ok_n = len(exec_ok)
+        summary.exec_ok_mean_score = (
+            round(sum(o.normalized_score for o in exec_ok) / len(exec_ok), 4) if exec_ok else 0.0
+        )
 
     for key, attr in (("by_challenge", "challenge"), ("by_difficulty", "difficulty")):
         groups: dict[str, list[CaseOutcome]] = {}
@@ -728,6 +753,27 @@ def summarize_arm(
     return summary
 
 
+def holm_adjust(p_values: Sequence[float]) -> list[float]:
+    """Step-down Holm-Bonferroni family-wise error rate adjustment."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda pair: pair[1])
+    adjusted = [0.0] * m
+    running_max = 0.0
+    for rank, (orig_idx, pval) in enumerate(indexed):
+        scaled = min(1.0, max(0.0, pval) * (m - rank))
+        running_max = max(running_max, scaled)
+        adjusted[orig_idx] = running_max
+    return adjusted
+
+
+def _wlt(deltas: Sequence[float]) -> list[int]:
+    wins = sum(1 for d in deltas if d > 1e-12)
+    losses = sum(1 for d in deltas if d < -1e-12)
+    return [wins, losses, len(deltas) - wins - losses]
+
+
 def paired_comparisons(
     results_by_arm: dict[str, list[CaseOutcome]],
     baseline_arm: str,
@@ -742,7 +788,8 @@ def paired_comparisons(
         if arm == baseline_arm:
             continue
         deltas: list[float] = []
-        wins = losses = ties = 0
+        deltas_ok: list[float] = []
+        by_ch: dict[str, list[float]] = {}
         mc_b = mc_c = 0
         for o in outcomes:
             if o.api_error or o.judge_schema_error or o.budget_skipped:
@@ -752,24 +799,40 @@ def paired_comparisons(
                 continue
             d = o.normalized_score - b.normalized_score
             deltas.append(d)
-            if d > 1e-12:
-                wins += 1
-            elif d < -1e-12:
-                losses += 1
-            else:
-                ties += 1
+            by_ch.setdefault(o.challenge, []).append(d)
+            if not o.code_exec_failed and not b.code_exec_failed:
+                deltas_ok.append(d)
             if o.passed and not b.passed:
                 mc_b += 1
             elif b.passed and not o.passed:
                 mc_c += 1
+        ch_deltas = [sum(vals) / len(vals) for vals in by_ch.values()]
         comps[f"{arm}_vs_{baseline_arm}"] = {
             "n_paired": len(deltas),
             "mean_delta": round(sum(deltas) / len(deltas), 4) if deltas else 0.0,
-            "score_wins_losses_ties": [wins, losses, ties],
+            "score_wins_losses_ties": _wlt(deltas),
             "sign_test_p": round(exact_sign_test_p(deltas), 6),
             "pass_cand_only_base_only": [mc_b, mc_c],
             "mcnemar_p": round(exact_mcnemar_p(mc_b, mc_c), 6),
+            "n_clusters": len(ch_deltas),
+            "cluster_mean_delta": round(sum(ch_deltas) / len(ch_deltas), 4) if ch_deltas else 0.0,
+            "cluster_wins_losses_ties": _wlt(ch_deltas),
+            "cluster_sign_test_p": round(exact_sign_test_p(ch_deltas), 6),
+            "n_both_exec_ok": len(deltas_ok),
+            "mean_delta_both_exec_ok": (
+                round(sum(deltas_ok) / len(deltas_ok), 4) if deltas_ok else 0.0
+            ),
+            "wlt_both_exec_ok": _wlt(deltas_ok),
+            "sign_test_p_both_exec_ok": round(exact_sign_test_p(deltas_ok), 6),
         }
+
+    keys = list(comps.keys())
+    if keys:
+        case_holm = holm_adjust([comps[k]["sign_test_p"] for k in keys])
+        ch_holm = holm_adjust([comps[k]["cluster_sign_test_p"] for k in keys])
+        for k, cp, chp in zip(keys, case_holm, ch_holm):
+            comps[k]["sign_test_p_holm"] = round(cp, 6)
+            comps[k]["cluster_sign_test_p_holm"] = round(chp, 6)
     return comps
 
 
@@ -821,6 +884,7 @@ def run_single_case(
     secrets: Sequence[str],
     worker_max_tokens: int = 4096,
     disable_thinking: bool = False,
+    code_timeout_s: float = CODE_TIMEOUT_S,
     cached_worker: CaseOutcome | None = None,
 ) -> CaseOutcome:
     t0 = time.monotonic()
@@ -835,7 +899,7 @@ def run_single_case(
     if mode == "mock":
         if protocol == "code_assisted":
             code = extract_python_code(_mock_code_for_case(case))
-            ok, _out, err = run_isolated_python(code, case.csv_path)
+            ok, _out, err = run_isolated_python(code, case.csv_path, timeout_s=code_timeout_s)
             if not ok:
                 outcome.code_exec_failed = True
                 outcome.error = err[:200]
@@ -853,11 +917,11 @@ def run_single_case(
             return outcome
 
     try:
-        new_worker_cost = 0.0
         if cached_worker is not None and cached_worker.worker_reply.strip():
             reply = cached_worker.worker_reply
             outcome.worker_reply = reply
             outcome.code_exec_failed = cached_worker.code_exec_failed
+            outcome.worker_truncated = cached_worker.worker_truncated
             outcome.worker_prompt_tokens = cached_worker.worker_prompt_tokens
             outcome.worker_cached_tokens = cached_worker.worker_cached_tokens
             outcome.worker_completion_tokens = cached_worker.worker_completion_tokens
@@ -866,7 +930,7 @@ def run_single_case(
             worker_extra = {"thinking": {"type": "disabled"}} if disable_thinking else None
             if protocol == "direct":
                 user_prompt = build_direct_user_prompt(case, preview_rows=preview_rows)
-                reply, pt, cached, ct = _call_chat_completion(
+                reply, pt, cached, ct, fin = _call_chat_completion(
                     base_url=base_url,
                     api_key=api_key,
                     model=model,
@@ -878,9 +942,12 @@ def run_single_case(
                 outcome.worker_prompt_tokens += pt
                 outcome.worker_cached_tokens += cached
                 outcome.worker_completion_tokens += ct
+                outcome.worker_truncated = fin == "length"
+                with spend_lock:
+                    spent_usd[0] += _estimate_cost(pt, cached, ct, price_in, price_out)
             else:
                 cg_prompt = build_codegen_user_prompt(case, preview_rows=min(preview_rows, 5))
-                code_reply, pt1, c1, ct1 = _call_chat_completion(
+                code_reply, pt1, c1, ct1, fin1 = _call_chat_completion(
                     base_url=base_url,
                     api_key=api_key,
                     model=model,
@@ -892,13 +959,17 @@ def run_single_case(
                 outcome.worker_prompt_tokens += pt1
                 outcome.worker_cached_tokens += c1
                 outcome.worker_completion_tokens += ct1
+                with spend_lock:
+                    spent_usd[0] += _estimate_cost(pt1, c1, ct1, price_in, price_out)
                 if not code_reply.strip():
                     raise RuntimeError("empty worker code reply (possible reasoning truncation)")
                 code_text = extract_python_code(code_reply)
-                ok, exec_out, exec_err = run_isolated_python(code_text, case.csv_path)
+                ok, exec_out, exec_err = run_isolated_python(
+                    code_text, case.csv_path, timeout_s=code_timeout_s
+                )
                 outcome.code_exec_failed = not ok
                 interp_prompt = build_interpret_user_prompt(case, code_text, exec_out, exec_err, ok)
-                reply, pt2, c2, ct2 = _call_chat_completion(
+                reply, pt2, c2, ct2, fin2 = _call_chat_completion(
                     base_url=base_url,
                     api_key=api_key,
                     model=model,
@@ -910,16 +981,9 @@ def run_single_case(
                 outcome.worker_prompt_tokens += pt2
                 outcome.worker_cached_tokens += c2
                 outcome.worker_completion_tokens += ct2
-
-            new_worker_cost = _estimate_cost(
-                outcome.worker_prompt_tokens,
-                outcome.worker_cached_tokens,
-                outcome.worker_completion_tokens,
-                price_in,
-                price_out,
-            )
-            with spend_lock:
-                spent_usd[0] += new_worker_cost
+                outcome.worker_truncated = fin1 == "length" or fin2 == "length"
+                with spend_lock:
+                    spent_usd[0] += _estimate_cost(pt2, c2, ct2, price_in, price_out)
 
             if not reply.strip():
                 raise RuntimeError("empty worker reply (possible reasoning truncation)")
@@ -932,7 +996,7 @@ def run_single_case(
             'Return ONLY JSON: {"scores": [0|1, ...]} with exact length '
             f"{len(case.rubric_criteria)}."
         )
-        j_reply, jpt, jcached, jct = _call_chat_completion(
+        j_reply, jpt, jcached, jct, _jfin = _call_chat_completion(
             base_url=judge_base_url,
             api_key=judge_api_key,
             model=judge_model,
@@ -971,30 +1035,32 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         f"- Cases loaded: `{report['cases_count']}` (difficulty=`{report['difficulty']}`)",
         f"- Model: `{report['model']}` | Blind judge: `{report['judge_model']}`",
         "",
-        "| Arm | Scored/Total | Mean Reliability (95% Cluster CI) | Pass Rate (≥{:.0%}) | Code Err | Judge Err | API Err | Cost (USD) |".format(
+        "| Arm | Scored/Total | Mean (95% Cluster CI) | ExecOK Mean (n) | Pass (≥{:.0%}) | Code Err | Trunc | Judge/API Err | Cost (USD) |".format(
             report["pass_threshold"]
         ),
-        "| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |",
+        "| --- | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: |",
     ]
     for arm, s in report["summaries"].items():
         lines.append(
             f"| `{arm}` | {s['cases_scored']}/{s['cases_total']} | "
             f"{s['mean_score']:.4f} [{s['ci95_low']:.4f}, {s['ci95_high']:.4f}] | "
+            f"{s['exec_ok_mean_score']:.4f} ({s['exec_ok_n']}) | "
             f"{s['pass_rate']:.1%} ({s['pass_count']}) | "
-            f"{s['code_exec_errors']} | {s['judge_schema_errors']} | {s['api_errors']} | "
+            f"{s['code_exec_errors']} | {s['truncated_count']} | "
+            f"{s['judge_schema_errors']}/{s['api_errors']} | "
             f"${s['total_cost_usd']:.4f} |"
         )
     if report["comparisons_vs_bare"]:
         lines.extend(["", "## Paired Comparisons vs `bare`", ""])
-        lines.append("| Pair | n | Δ Mean | W/L/T | Sign p | Pass (C/B) | McNemar p |")
-        lines.append("| --- | ---: | ---: | :---: | ---: | :---: | ---: |")
+        lines.append("| Pair | n | Δ Mean | Case p (Holm) | Cluster Δ (C) | Cluster p (Holm) | Both ExecOK Δ (n) |")
+        lines.append("| --- | ---: | ---: | :---: | :---: | :---: | :---: |")
         for k, c in report["comparisons_vs_bare"].items():
             lines.append(
                 f"| `{k}` | {c['n_paired']} | {c['mean_delta']:+.4f} | "
-                f"{c['score_wins_losses_ties'][0]}/{c['score_wins_losses_ties'][1]}/{c['score_wins_losses_ties'][2]} | "
-                f"{c['sign_test_p']:.4f} | "
-                f"{c['pass_cand_only_base_only'][0]}/{c['pass_cand_only_base_only'][1]} | "
-                f"{c['mcnemar_p']:.4f} |"
+                f"{c['sign_test_p']:.4f} ({c['sign_test_p_holm']:.4f}) | "
+                f"{c['cluster_mean_delta']:+.4f} ({c['n_clusters']}) | "
+                f"{c['cluster_sign_test_p']:.4f} ({c['cluster_sign_test_p_holm']:.4f}) | "
+                f"{c['mean_delta_both_exec_ok']:+.4f} ({c['n_both_exec_ok']}) |"
             )
     return "\n".join(lines)
 
@@ -1028,6 +1094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--per-challenge", type=int, default=None, help="Balanced rotated sample size per challenge")
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--code-timeout", type=float, default=CODE_TIMEOUT_S)
     parser.add_argument("--max-budget-usd", type=float, default=2.00)
     parser.add_argument("--checkpoint", type=Path, default=None, help="JSONL checkpoint for incremental save & resume")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -1077,6 +1144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raw_o = dict(rec["outcome"])
                 raw_o["scores"] = tuple(raw_o.get("scores", ()))
                 raw_o.setdefault("worker_reply", "")
+                raw_o.setdefault("worker_truncated", False)
                 out_obj = CaseOutcome(**raw_o)
             except (json.JSONDecodeError, KeyError, TypeError):
                 continue
@@ -1156,6 +1224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         secrets=secrets,
                         worker_max_tokens=args.max_tokens,
                         disable_thinking=args.disable_thinking,
+                        code_timeout_s=args.code_timeout,
                         cached_worker=cached_workers.get((arm, case.case_id)),
                     ): case
                     for case in todo_cases
@@ -1196,6 +1265,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if "generic_analyst" in results_by_arm
         else {}
     )
+    valid_spend = sum(float(s["total_cost_usd"]) for s in summaries.values())
+    cum_spend = round(spent_usd[0], 6)
     report: dict[str, Any] = {
         "benchmark": "CausalPitfalls (arXiv:2505.13770)",
         "mode": args.mode,
@@ -1206,10 +1277,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "judge_model": args.judge_model,
         "worker_max_tokens": args.max_tokens,
         "disable_thinking": args.disable_thinking,
+        "code_timeout_s": args.code_timeout,
         "pass_threshold": args.pass_threshold,
         "cases_count": len(cases),
         "skipped_notes": skipped,
-        "total_spend_usd": round(spent_usd[0], 6),
+        "valid_spend_usd": round(valid_spend, 6),
+        "cumulative_spend_usd": cum_spend,
+        "total_spend_usd": cum_spend,
         "summaries": summaries,
         "comparisons_vs_bare": comp_bare,
         "comparisons_vs_generic_analyst": comp_generic,
