@@ -998,6 +998,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--max-budget-usd", type=float, default=2.00)
+    parser.add_argument("--checkpoint", type=Path, default=None, help="JSONL checkpoint for incremental save & resume")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -1029,41 +1030,109 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not cases:
         raise RuntimeError(f"No CausalPitfalls cases loaded from {args.data_dir}")
 
+    # Load existing valid outcomes from JSONL checkpoint if resuming.
+    cached_outcomes: dict[tuple[str, str], CaseOutcome] = {}
+    spent_init = 0.0
+    if args.checkpoint is not None and args.checkpoint.is_file():
+        for line in args.checkpoint.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                arm_k = str(rec["arm"])
+                raw_o = dict(rec["outcome"])
+                raw_o["scores"] = tuple(raw_o.get("scores", ()))
+                out_obj = CaseOutcome(**raw_o)
+            except (json.JSONDecodeError, KeyError, TypeError):
+                continue
+            if not (out_obj.api_error or out_obj.judge_schema_error or out_obj.budget_skipped):
+                cached_outcomes[(arm_k, out_obj.case_id)] = out_obj
+            spent_init += _estimate_cost(
+                out_obj.worker_prompt_tokens,
+                out_obj.worker_cached_tokens,
+                out_obj.worker_completion_tokens,
+                args.price_in,
+                args.price_out,
+            ) + _estimate_cost(
+                out_obj.judge_prompt_tokens,
+                out_obj.judge_cached_tokens,
+                out_obj.judge_completion_tokens,
+                args.judge_price_in,
+                args.judge_price_out,
+            )
+        print(
+            f"[checkpoint] resumed {len(cached_outcomes)} valid outcomes "
+            f"(prior est. spend=${spent_init:.4f})",
+            file=sys.stderr,
+            flush=True,
+        )
+
     spend_lock = threading.Lock()
-    spent_usd = [0.0]
+    ckpt_lock = threading.Lock()
+    spent_usd = [spent_init]
     results_by_arm: dict[str, list[CaseOutcome]] = {}
+    if args.checkpoint is not None:
+        args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
 
     for arm in arms:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-            futs = [
-                pool.submit(
-                    run_single_case,
-                    mode=args.mode,
-                    arm=arm,  # type: ignore[arg-type]
-                    protocol=args.protocol,
-                    case=case,
-                    pass_threshold=args.pass_threshold,
-                    preview_rows=args.preview_rows,
-                    spend_lock=spend_lock,
-                    spent_usd=spent_usd,
-                    max_budget_usd=args.max_budget_usd,
-                    model=args.model,
-                    base_url=args.base_url,
-                    api_key=api_key,
-                    price_in=args.price_in,
-                    price_out=args.price_out,
-                    judge_model=args.judge_model,
-                    judge_base_url=args.judge_base_url,
-                    judge_api_key=judge_api_key,
-                    judge_price_in=args.judge_price_in,
-                    judge_price_out=args.judge_price_out,
-                    secrets=secrets,
-                    worker_max_tokens=args.max_tokens,
-                    disable_thinking=args.disable_thinking,
-                )
-                for case in cases
-            ]
-            results_by_arm[arm] = [f.result() for f in futs]
+        arm_results: dict[str, CaseOutcome] = {}
+        todo_cases: list[CausalPitfallCase] = []
+        for case in cases:
+            prev = cached_outcomes.get((arm, case.case_id))
+            if prev is not None:
+                arm_results[case.case_id] = prev
+            else:
+                todo_cases.append(case)
+
+        done_count = len(arm_results)
+        if todo_cases:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                fut_map = {
+                    pool.submit(
+                        run_single_case,
+                        mode=args.mode,
+                        arm=arm,  # type: ignore[arg-type]
+                        protocol=args.protocol,
+                        case=case,
+                        pass_threshold=args.pass_threshold,
+                        preview_rows=args.preview_rows,
+                        spend_lock=spend_lock,
+                        spent_usd=spent_usd,
+                        max_budget_usd=args.max_budget_usd,
+                        model=args.model,
+                        base_url=args.base_url,
+                        api_key=api_key,
+                        price_in=args.price_in,
+                        price_out=args.price_out,
+                        judge_model=args.judge_model,
+                        judge_base_url=args.judge_base_url,
+                        judge_api_key=judge_api_key,
+                        judge_price_in=args.judge_price_in,
+                        judge_price_out=args.judge_price_out,
+                        secrets=secrets,
+                        worker_max_tokens=args.max_tokens,
+                        disable_thinking=args.disable_thinking,
+                    ): case
+                    for case in todo_cases
+                }
+                for fut in concurrent.futures.as_completed(fut_map):
+                    outcome = fut.result()
+                    arm_results[outcome.case_id] = outcome
+                    done_count += 1
+                    if args.checkpoint is not None:
+                        line = json.dumps({"arm": arm, "outcome": outcome.__dict__}, ensure_ascii=False)
+                        line = _redact_secrets(line, secrets)
+                        with ckpt_lock, args.checkpoint.open("a", encoding="utf-8") as fh:
+                            fh.write(line + "\n")
+                            fh.flush()
+                    if done_count % 10 == 0 or done_count == len(cases):
+                        print(
+                            f"[progress] arm={arm} {done_count}/{len(cases)} "
+                            f"spend=${spent_usd[0]:.4f}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+        results_by_arm[arm] = [arm_results[c.case_id] for c in cases]
 
     summaries = {
         arm: summarize_arm(
@@ -1089,6 +1158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "difficulty": args.difficulty,
         "model": args.model,
         "judge_model": args.judge_model,
+        "worker_max_tokens": args.max_tokens,
+        "disable_thinking": args.disable_thinking,
         "pass_threshold": args.pass_threshold,
         "cases_count": len(cases),
         "skipped_notes": skipped,
