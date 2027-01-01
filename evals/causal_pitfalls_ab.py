@@ -561,8 +561,9 @@ def _call_chat_completion(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.0,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     response_format_json: bool = False,
+    extra_body: dict[str, Any] | None = None,
     timeout_s: float = 90.0,
 ) -> tuple[str, int, int, int]:
     if httpx is None:
@@ -579,6 +580,8 @@ def _call_chat_completion(
     }
     if response_format_json:
         body["response_format"] = {"type": "json_object"}
+    if extra_body:
+        body.update(extra_body)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     ctx = ssl.create_default_context()
     last_exc: Exception | None = None
@@ -801,6 +804,8 @@ def run_single_case(
     judge_price_in: float,
     judge_price_out: float,
     secrets: Sequence[str],
+    worker_max_tokens: int = 4096,
+    disable_thinking: bool = False,
 ) -> CaseOutcome:
     t0 = time.monotonic()
     outcome = CaseOutcome(
@@ -833,6 +838,7 @@ def run_single_case(
 
     try:
         sys_prompt = build_arm_system_prompt(arm)
+        worker_extra = {"thinking": {"type": "disabled"}} if disable_thinking else None
         if protocol == "direct":
             user_prompt = build_direct_user_prompt(case, preview_rows=preview_rows)
             reply, pt, cached, ct = _call_chat_completion(
@@ -841,6 +847,8 @@ def run_single_case(
                 model=model,
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
+                max_tokens=worker_max_tokens,
+                extra_body=worker_extra,
             )
             outcome.worker_prompt_tokens += pt
             outcome.worker_cached_tokens += cached
@@ -853,10 +861,14 @@ def run_single_case(
                 model=model,
                 system_prompt=sys_prompt,
                 user_prompt=cg_prompt,
+                max_tokens=worker_max_tokens,
+                extra_body=worker_extra,
             )
             outcome.worker_prompt_tokens += pt1
             outcome.worker_cached_tokens += c1
             outcome.worker_completion_tokens += ct1
+            if not code_reply.strip():
+                raise RuntimeError("empty worker code reply (possible reasoning truncation)")
             code_text = extract_python_code(code_reply)
             ok, exec_out, exec_err = run_isolated_python(code_text, case.csv_path)
             outcome.code_exec_failed = not ok
@@ -867,10 +879,15 @@ def run_single_case(
                 model=model,
                 system_prompt=sys_prompt,
                 user_prompt=interp_prompt,
+                max_tokens=worker_max_tokens,
+                extra_body=worker_extra,
             )
             outcome.worker_prompt_tokens += pt2
             outcome.worker_cached_tokens += c2
             outcome.worker_completion_tokens += ct2
+
+        if not reply.strip():
+            raise RuntimeError("empty worker reply (possible reasoning truncation)")
 
         judge_user = (
             "CRITERIA:\n"
@@ -978,6 +995,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--judge-api-key-env", default="EVAL_JUDGE_KEY")
     parser.add_argument("--judge-price-in", type=float, default=2.50)
     parser.add_argument("--judge-price-out", type=float, default=10.00)
+    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--max-budget-usd", type=float, default=2.00)
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--out", type=Path, default=None)
@@ -1039,6 +1058,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     judge_price_in=args.judge_price_in,
                     judge_price_out=args.judge_price_out,
                     secrets=secrets,
+                    worker_max_tokens=args.max_tokens,
+                    disable_thinking=args.disable_thinking,
                 )
                 for case in cases
             ]

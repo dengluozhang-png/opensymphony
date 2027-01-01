@@ -188,3 +188,45 @@ def test_cli_mock_direct_and_code_assisted(tmp_path: Path) -> None:
             assert 0.0 <= s["mean_score"] <= 1.0
         assert "v02_athena_vs_bare" in payload["comparisons_vs_bare"]
         assert "v02_athena_vs_generic_analyst" in payload["comparisons_vs_generic_analyst"]
+
+
+def test_empty_worker_reply_fails_closed_without_judging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
+    calls: list[str] = []
+
+    def fake_call(**kwargs: object) -> tuple[str, int, int, int]:
+        calls.append(str(kwargs.get("model")))
+        return "", 100, 0, 4096
+
+    monkeypatch.setattr(cp, "_call_chat_completion", fake_call)
+    outcome = cp.run_single_case(
+        mode="live",
+        arm="bare",
+        protocol="direct",
+        case=cases[0],
+        pass_threshold=0.8,
+        preview_rows=5,
+        spend_lock=threading.Lock(),
+        spent_usd=[0.0],
+        max_budget_usd=1.0,
+        model="fake-worker",
+        base_url="https://example.invalid/v1",
+        api_key="dummy-w",
+        price_in=0.3,
+        price_out=1.2,
+        judge_model="fake-judge",
+        judge_base_url="https://example.invalid/v1",
+        judge_api_key="dummy-j",
+        judge_price_in=0.0,
+        judge_price_out=0.0,
+        secrets=[],
+    )
+    assert outcome.api_error is True
+    assert "empty worker reply" in outcome.error
+    assert calls == ["fake-worker"]
+
