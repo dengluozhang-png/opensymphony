@@ -149,17 +149,31 @@ def get_file_line_count(repo_root: Path, commit_sha: str, file_path: str) -> int
 
 
 DEFAULT_AGENT_REGEX = r"(?i)(agent/|opensymphony|bot\]|\[agent\])"
-SUBJECT_AGENT_MARKER_RE = re.compile(r"(?i)(\[agent\]|bot\]|(?:^|[\s'\"(/])agent/)")
+DEFAULT_SUBJECT_AGENT_REGEX = (
+    r"(?i)^(?!revert\b)(?:"
+    r"merge pull request #\d+ from [^\s/]+/agent/|"
+    r"merge (?:remote-tracking )?branch ['\"](?:[^\s/'\"]+/)?agent/|"
+    r"[^\n]*(?:\[agent\]|(?:\[|-)bot\]|(?:^|[\s'\"])agent/)"
+    r")"
+)
+DEFAULT_SUBJECT_AGENT_PATTERN = re.compile(DEFAULT_SUBJECT_AGENT_REGEX)
 
 
-def is_agent_commit(commit: CommitRecord, agent_pattern: re.Pattern[str]) -> bool:
+def is_agent_commit(
+    commit: CommitRecord,
+    agent_pattern: re.Pattern[str],
+    subject_pattern: re.Pattern[str] | None = None,
+) -> bool:
     if commit.generated_by and agent_pattern.search(commit.generated_by):
         return True
     identity = f"{commit.author_name} {commit.author_email}"
     if agent_pattern.search(identity):
         return True
-    # Subject 仅认显式 Agent 标签/分支前缀，避免人类提交提及 "opensymphony" 被误判为 Agent 提交
-    return bool(SUBJECT_AGENT_MARKER_RE.search(commit.subject))
+    if subject_pattern is None:
+        subj_pat = DEFAULT_SUBJECT_AGENT_PATTERN if agent_pattern.pattern == DEFAULT_AGENT_REGEX else agent_pattern
+    else:
+        subj_pat = subject_pattern
+    return bool(subj_pat.search(commit.subject))
 
 
 def extract_human_rework(
@@ -170,9 +184,18 @@ def extract_human_rework(
     min_rework_ratio: float = 0.30,
     min_changed_lines: int = 5,
     agent_regex: str = DEFAULT_AGENT_REGEX,
+    subject_agent_regex: str | None = None,
 ) -> list[ReworkEvent]:
+    if not agent_regex:
+        raise ValueError("agent_regex must be a non-empty regular expression")
     commits = parse_git_log(repo_root, since_days=since_days)
     pattern = re.compile(agent_regex)
+    if subject_agent_regex is not None:
+        subject_pattern = re.compile(r"(?!)") if subject_agent_regex == "" else re.compile(subject_agent_regex)
+    elif agent_regex == DEFAULT_AGENT_REGEX:
+        subject_pattern = DEFAULT_SUBJECT_AGENT_PATTERN
+    else:
+        subject_pattern = pattern
     window_sec = int(window_hours * 3600)
 
     # 当前路径 -> (最近一次 agent 提交, 该文件在该提交中的原始路径)
@@ -183,7 +206,7 @@ def extract_human_rework(
         # 先一次性摘下本提交所有被重命名的旧路径，避免互换重命名时互相覆盖
         moved = {new: last_agent_touch.pop(old, None) for new, old in c.renames.items()}
 
-        if is_agent_commit(c, pattern):
+        if is_agent_commit(c, pattern, subject_pattern):
             for path in c.files:
                 last_agent_touch[path] = (c, path)
             continue
@@ -242,6 +265,7 @@ def main() -> int:
     parser.add_argument("--window-hours", type=float, default=48.0)
     parser.add_argument("--min-ratio", type=float, default=0.30)
     parser.add_argument("--agent-regex", type=str, default=DEFAULT_AGENT_REGEX)
+    parser.add_argument("--subject-agent-regex", type=str, default=None)
     args = parser.parse_args()
 
     events = extract_human_rework(
@@ -250,6 +274,7 @@ def main() -> int:
         window_hours=args.window_hours,
         min_rework_ratio=args.min_ratio,
         agent_regex=args.agent_regex,
+        subject_agent_regex=args.subject_agent_regex,
     )
     for ev in events:
         print(json.dumps(asdict(ev), ensure_ascii=False))

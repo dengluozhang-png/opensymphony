@@ -6,6 +6,7 @@ import pytest
 
 from opensymphony.governance.gap_update_policy import (
     IMMUTABLE_MARKER,
+    MAX_DEFINITION_CHARS,
     MAX_DEFINITION_LINES,
     MIN_NEGATIVE_SAMPLES,
     MIN_SPAN_SECONDS,
@@ -233,7 +234,7 @@ def test_reject_non_strict_int_negative_sample_count(bad_count: object) -> None:
     assert res.verdict == PolicyVerdict.REJECT_PRECISION_REGRESSION
 
 
-@pytest.mark.parametrize("bad_ts", [False, True, 1_767_225_600.5])
+@pytest.mark.parametrize("bad_ts", [False, True, 1_767_225_600.5, 0, -1, -100_000, "1767225600"])
 def test_reject_non_strict_int_timestamp_epoch(bad_ts: object) -> None:
     ev = list(make_evidences())
     ev[0] = GapEvidence(
@@ -245,3 +246,91 @@ def test_reject_non_strict_int_timestamp_epoch(bad_ts: object) -> None:
     )
     res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, tuple(ev), make_metrics()))
     assert res.verdict == PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE
+
+
+def test_reject_single_line_char_bloat() -> None:
+    huge_line = "x" * (MAX_DEFINITION_CHARS + 1)
+    bloated = f"# v1.1\n{huge_line}\n\n{IMMUTABLE_MARKER}\n" + BASE_DEFINITION.split(IMMUTABLE_MARKER, 1)[1]
+    res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, bloated, make_evidences(), make_metrics()))
+    assert res.verdict == PolicyVerdict.REJECT_DEFINITION_BLOAT
+
+
+def test_mixed_none_and_int_exit_code_on_same_evidence_key_does_not_crash() -> None:
+    ev = make_evidences()
+    ev_with_none = ev + (
+        GapEvidence(
+            trace_id=ev[0].trace_id,
+            task_id=ev[0].task_id,
+            root_commit=ev[0].root_commit,
+            timestamp_epoch=ev[0].timestamp_epoch,
+            exit_code=None,
+        ),
+    )
+    res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, ev_with_none, make_metrics()))
+    assert res.verdict == PolicyVerdict.READY_FOR_HITL
+    assert len(res.state_hash) == 64
+
+
+def test_whitespace_padded_duplicates_cannot_bypass_gate3_and_normalize_hash() -> None:
+    base_ts = 1_767_225_600
+    padded_dups = (
+        GapEvidence("t1", "task1", "c1", base_ts, 1),
+        GapEvidence(" t1 ", " task1 ", " c1 ", base_ts + 60, 1),
+        GapEvidence("t1\t", "task1\n", "c1 ", base_ts + MIN_SPAN_SECONDS, 1),
+    )
+    res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, padded_dups, make_metrics()))
+    assert res.verdict == PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE
+
+    ev_clean = make_evidences()
+    ev_padded = tuple(
+        GapEvidence(f" {e.trace_id} ", f" {e.task_id} ", f" {e.root_commit} ", e.timestamp_epoch, e.exit_code)
+        for e in ev_clean
+    )
+    r_clean = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, ev_clean, make_metrics()))
+    r_padded = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, ev_padded, make_metrics()))
+    assert r_clean.verdict == PolicyVerdict.READY_FOR_HITL
+    assert r_padded.verdict == PolicyVerdict.READY_FOR_HITL
+    assert r_clean.state_hash == r_padded.state_hash
+
+
+def test_fail_closed_on_heterogeneous_types_and_negative_zero_hash_normalization() -> None:
+    # 1. None corpus_hash fails closed without TypeError
+    res_none_hash = evaluate_gap_update(
+        GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, make_evidences(), make_metrics(corpus_hash=None))  # type: ignore[arg-type]
+    )
+    assert res_none_hash.verdict == PolicyVerdict.REJECT_PRECISION_REGRESSION
+
+    # 2. Mixed int/str timestamp_epoch on same key fails closed without sorted() TypeError
+    ev = make_evidences()
+    ev_mixed_ts = ev + (
+        GapEvidence(ev[0].trace_id, ev[0].task_id, ev[0].root_commit, str(ev[0].timestamp_epoch), 1),  # type: ignore[arg-type]
+    )
+    res_mixed_ts = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, ev_mixed_ts, make_metrics()))
+    assert res_mixed_ts.verdict == PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE
+
+    # 3. bool exit_code fails closed
+    ev_bool_ec = list(ev)
+    ev_bool_ec[0] = GapEvidence(ev[0].trace_id, ev[0].task_id, ev[0].root_commit, ev[0].timestamp_epoch, True)  # type: ignore[arg-type]
+    res_bool_ec = evaluate_gap_update(
+        GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, tuple(ev_bool_ec), make_metrics())
+    )
+    assert res_bool_ec.verdict == PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE
+
+    # 4. -0.0 and 0.0 produce identical state_hash
+    r_pos0 = evaluate_gap_update(
+        GapRevisionProposal(
+            BASE_DEFINITION,
+            VALID_PROPOSED,
+            ev,
+            make_metrics(baseline_recall=0.0, candidate_recall=0.5, baseline_fp_rate=0.0, candidate_fp_rate=0.0),
+        )
+    )
+    r_neg0 = evaluate_gap_update(
+        GapRevisionProposal(
+            BASE_DEFINITION,
+            VALID_PROPOSED,
+            ev,
+            make_metrics(baseline_recall=-0.0, candidate_recall=0.5, baseline_fp_rate=-0.0, candidate_fp_rate=-0.0),
+        )
+    )
+    assert r_pos0.state_hash == r_neg0.state_hash
