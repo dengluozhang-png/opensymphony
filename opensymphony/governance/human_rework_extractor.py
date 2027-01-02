@@ -94,6 +94,53 @@ def _parse_numstat_z(body: str) -> tuple[dict[str, tuple[int, int]], dict[str, s
     return files, renames
 
 
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+MAX_MERGE_TRAILER_COMMITS = 200
+
+
+def _collect_merged_branch_trailers(repo_root: Path, parents: list[str]) -> tuple[str, str]:
+    """收集合并提交引入的侧分支提交中的 Generated-By / Co-Authored-By trailer。
+
+    使用 `<p2...> --not <p1>` 严格限定在被合入分支自身，绝不泄漏主分支历史。
+    """
+    if len(parents) < 2 or not all(HEX_SHA_RE.match(p) for p in parents):
+        return "", ""
+    fmt = (
+        f"{RECORD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x2c)"
+        f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x2c)"
+    )
+    raw = run_git(
+        repo_root,
+        [
+            "log",
+            f"-n{MAX_MERGE_TRAILER_COMMITS}",
+            f"--format={fmt}",
+            *parents[1:],
+            "--not",
+            parents[0],
+        ],
+    )
+    gen_vals: dict[str, None] = {}
+    co_vals: dict[str, None] = {}
+    for chunk in raw.split(RECORD_SEP):
+        cleaned = chunk.strip("\r\n")
+        if not cleaned:
+            continue
+        parts = cleaned.split(FIELD_SEP, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        g_raw, c_raw = parts
+        for item in g_raw.split(","):
+            val = item.strip()
+            if val:
+                gen_vals[val] = None
+        for item in c_raw.split(","):
+            val = item.strip()
+            if val:
+                co_vals[val] = None
+    return ",".join(gen_vals), ",".join(co_vals)
+
+
 def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
     # -m --first-parent: 让 PR Merge Commit 输出相对主分支的文件变动
     # -z -M: NUL 分隔 + 重命名检测，纯 git mv 表现为 0/0 的 rename 项而非 旧文件全删 + 新文件全增
@@ -102,6 +149,7 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
         f"{RECORD_SEP}%H{FIELD_SEP}%ct{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%s"
         f"{FIELD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x2c)"
         f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x2c)"
+        f"{FIELD_SEP}%P"
     )
     raw = run_git(
         repo_root,
@@ -123,10 +171,20 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
         if not chunk.strip("\r\n\0"):
             continue
         header_str, _, body = chunk.partition("\0")
-        header = header_str.split(FIELD_SEP, maxsplit=6)
-        if len(header) != 7:
+        header = header_str.split(FIELD_SEP, maxsplit=7)
+        if len(header) != 8:
             continue
-        sha, ts_str, author_name, author_email, subject, generated_by, co_authored_by = header
+        sha, ts_str, author_name, author_email, subject, generated_by, co_authored_by, parents_str = header
+        generated_by = generated_by.strip()
+        co_authored_by = co_authored_by.strip()
+        parents = parents_str.strip().split()
+        # 普通 GitHub Merge Commit 不会把侧分支提交里的 trailer 复制到自身 message 上
+        if len(parents) >= 2 and (not generated_by or not co_authored_by):
+            branch_gen, branch_co = _collect_merged_branch_trailers(repo_root, parents)
+            if not generated_by:
+                generated_by = branch_gen
+            if not co_authored_by:
+                co_authored_by = branch_co
         files, renames = _parse_numstat_z(body)
         commits.append(
             CommitRecord(
@@ -135,10 +193,10 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
                 author_name=author_name,
                 author_email=author_email,
                 subject=subject,
-                generated_by=generated_by.strip(),
+                generated_by=generated_by,
                 files=files,
                 renames=renames,
-                co_authored_by=co_authored_by.strip(),
+                co_authored_by=co_authored_by,
             )
         )
     return commits
