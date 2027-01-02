@@ -71,8 +71,9 @@ DEFAULT_DATA_PATH = (
     Path.home() / ".cache" / "clarify_code_bench" / "data" / "ClarifyCodeBench.jsonl"
 )
 
-ArmName = Literal["bare", "generic_architect", "v02_themis", "themis_minimal"]
+ArmName = Literal["bare", "generic_architect", "v02_themis", "themis_minimal", "themis_focused"]
 DEFAULT_ARMS: tuple[ArmName, ...] = ("bare", "generic_architect", "v02_themis", "themis_minimal")
+ALL_ARMS: tuple[ArmName, ...] = (*DEFAULT_ARMS, "themis_focused")
 
 FOLLOWUP_TEXT = (
     "\nBased on our current conversation, please ask a clarifying question or generate the code."
@@ -193,6 +194,21 @@ Check only implementation-blocking gaps in the specification:
 2. Unambiguous definitions of terms, tie-breaking, comparison rules, and units.
 3. Exact output format, ordering, and numerical precision.
 If one critical gap could change the output, ask that single question directly. Once all blocking gaps are resolved, emit the final code immediately without extra rounds.
+Follow the exact [CODE] or [QUESTION] output format below with no extra text.
+"""
+
+# Turn-0 precision experimental candidate (NOT promoted into core souls until proven by live A/B).
+# Hypothesis: quoting the exact ambiguous phrase and its competing output-changing interpretations
+# keeps v02_themis's calibrated J_ask while raising strict Turn-0 key-question hit precision (J_hit).
+THEMIS_FOCUSED_PREFIX = """\
+# Targeted Ambiguity Check (Before Coding)
+
+Before writing code, check whether a specific phrase or rule in the problem statement admits two or more valid interpretations that would produce different outputs on a legal input:
+1. Quote the exact ambiguous phrase, boundary, term, tie-breaker, or output rule.
+2. Ask ONE concrete question presenting the competing interpretations (no broad checklists or multi-part questions).
+3. If every rule affecting the output is already specified or resolved in prior clarifications, emit [CODE] immediately without asking extra rounds.
+4. Never ask about standard conventions that cannot change the program output.
+
 Follow the exact [CODE] or [QUESTION] output format below with no extra text.
 """
 
@@ -467,6 +483,8 @@ def build_arm_system_prompt(arm: ArmName) -> str:
         return f"{_load_v02_themis_prefix().strip()}\n\n{OFFICIAL_SYSTEM_PROMPT}"
     if arm == "themis_minimal":
         return f"{THEMIS_MINIMAL_PREFIX.strip()}\n\n{OFFICIAL_SYSTEM_PROMPT}"
+    if arm == "themis_focused":
+        return f"{THEMIS_FOCUSED_PREFIX.strip()}\n\n{OFFICIAL_SYSTEM_PROMPT}"
     raise ValueError(f"Unknown arm: {arm!r}")
 
 
@@ -667,6 +685,7 @@ def run_single_task(
             "generic_architect": 0.55,
             "v02_themis": 0.65,
             "themis_minimal": 0.60,
+            "themis_focused": 0.68,
         }[arm]
         # v02_themis mock asks slightly more rounds to exercise ORA penalty.
         extra_round = 1 if (arm == "v02_themis" and rng.random() < 0.35) else 0
@@ -1087,8 +1106,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     arms = tuple(a.strip() for a in args.arms.split(",") if a.strip())
     for a in arms:
-        if a not in DEFAULT_ARMS:
-            parser.error(f"Unknown arm {a!r}; choose from {DEFAULT_ARMS}")
+        if a not in ALL_ARMS:
+            parser.error(f"Unknown arm {a!r}; choose from {ALL_ARMS}")
     if args.consistency < 1 or args.consistency % 2 == 0:
         parser.error("--consistency must be a positive odd integer (e.g. 1 or 3)")
 

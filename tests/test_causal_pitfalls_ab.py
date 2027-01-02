@@ -429,4 +429,109 @@ def test_holm_adjust_and_cluster_exec_ok_stats() -> None:
     assert "sign_test_p_holm" in comp and "cluster_sign_test_p_holm" in comp
 
 
+def test_ast_syntax_gate_rejects_bad_syntax_without_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
 
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("subprocess should not be spawned on SyntaxError")
+
+    monkeypatch.setattr(cp.subprocess, "Popen", boom)
+    ok, _out, err = cp.run_isolated_python("def broken(:\n    pass\n", cases[0].csv_path)
+    assert ok is False
+    assert "SyntaxError" in err and "line 1" in err
+
+
+def test_code_self_repair_loop_and_error_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    ds_root = _write_synthetic_dataset(tmp_path)
+    cases, _ = cp.load_causal_pitfalls_cases(data_dir=ds_root, difficulty="very_hard")
+
+    # Case 1: max_code_retries=1 repairs a SyntaxError into runnable code.
+    seq_repair = iter(
+        [
+            ("```python\ndef broken(:\n    pass\n```", 100, 0, 20, "stop"),
+            ("```python\nprint('repaired ok')\n```", 120, 0, 25, "stop"),
+            ("Final analysis based on repaired output.", 140, 0, 30, "stop"),
+            ('{"scores": [1, 1, 1]}', 50, 0, 10, "stop"),
+        ]
+    )
+    monkeypatch.setattr(cp, "_call_chat_completion", lambda **_kw: next(seq_repair))
+    spent = [0.0]
+    o_rep = cp.run_single_case(
+        mode="live",
+        arm="v02_athena",
+        protocol="code_assisted",
+        case=cases[0],
+        pass_threshold=0.8,
+        preview_rows=5,
+        spend_lock=threading.Lock(),
+        spent_usd=spent,
+        max_budget_usd=1.0,
+        model="fake-worker",
+        base_url="https://example.invalid/v1",
+        api_key="secret-w",
+        price_in=1.0,
+        price_out=2.0,
+        judge_model="fake-judge",
+        judge_base_url="https://example.invalid/v1",
+        judge_api_key="secret-j",
+        judge_price_in=0.0,
+        judge_price_out=0.0,
+        secrets=["secret-w", "secret-j"],
+        max_code_retries=1,
+    )
+    assert o_rep.code_exec_failed is False
+    assert o_rep.code_exec_attempts == 2
+    assert o_rep.code_exec_repaired is True
+    assert o_rep.worker_prompt_tokens == 360
+    assert o_rep.worker_completion_tokens == 75
+    assert spent[0] > 0.0
+    summary = cp.summarize_arm(
+        "v02_athena", [o_rep], price_in=1.0, price_out=2.0, judge_price_in=0.0, judge_price_out=0.0
+    )
+    assert summary.code_exec_repaired_count == 1
+
+    # Case 2: max_code_retries=0 records redacted code_exec_error without retrying.
+    seq_noretry = iter(
+        [
+            ("```python\nraise ValueError('boom secret-w')\n```", 100, 0, 20, "stop"),
+            ("Fallback interpretation.", 110, 0, 20, "stop"),
+            ('{"scores": [0, 0, 0]}', 50, 0, 10, "stop"),
+        ]
+    )
+    monkeypatch.setattr(cp, "_call_chat_completion", lambda **_kw: next(seq_noretry))
+    o_fail = cp.run_single_case(
+        mode="live",
+        arm="bare",
+        protocol="code_assisted",
+        case=cases[0],
+        pass_threshold=0.8,
+        preview_rows=5,
+        spend_lock=threading.Lock(),
+        spent_usd=[0.0],
+        max_budget_usd=1.0,
+        model="fake-worker",
+        base_url="https://example.invalid/v1",
+        api_key="secret-w",
+        price_in=1.0,
+        price_out=2.0,
+        judge_model="fake-judge",
+        judge_base_url="https://example.invalid/v1",
+        judge_api_key="secret-j",
+        judge_price_in=0.0,
+        judge_price_out=0.0,
+        secrets=["secret-w", "secret-j"],
+        max_code_retries=0,
+    )
+    assert o_fail.code_exec_failed is True
+    assert o_fail.code_exec_attempts == 1
+    assert o_fail.code_exec_repaired is False
+    assert "ValueError" in o_fail.code_exec_error
+    assert "secret-w" not in o_fail.code_exec_error
+    assert "[REDACTED]" in o_fail.code_exec_error
