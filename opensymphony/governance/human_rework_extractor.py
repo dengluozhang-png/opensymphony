@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from typing import Literal
 
 RECORD_SEP = "\x1e"
 FIELD_SEP = "\x1f"
+TRAILER_SEP = "\x1d"
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,17 @@ HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 MAX_MERGE_TRAILER_COMMITS = 200
 
 
+def _merge_trailer_values(*raw_blocks: str) -> str:
+    """保序去重合并多个 TRAILER_SEP 分隔的 trailer 值块，完整保留人名中的逗号。"""
+    seen: dict[str, None] = {}
+    for block in raw_blocks:
+        for item in block.split(TRAILER_SEP):
+            val = item.strip()
+            if val:
+                seen[val] = None
+    return "\n".join(seen)
+
+
 def _collect_merged_branch_trailers(repo_root: Path, parents: list[str]) -> tuple[str, str]:
     """收集合并提交引入的侧分支提交中的 Generated-By / Co-Authored-By trailer。
 
@@ -106,8 +119,8 @@ def _collect_merged_branch_trailers(repo_root: Path, parents: list[str]) -> tupl
     if len(parents) < 2 or not all(HEX_SHA_RE.match(p) for p in parents):
         return "", ""
     fmt = (
-        f"{RECORD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x2c)"
-        f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x2c)"
+        f"{RECORD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x1d)"
+        f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x1d)"
     )
     raw = run_git(
         repo_root,
@@ -120,8 +133,8 @@ def _collect_merged_branch_trailers(repo_root: Path, parents: list[str]) -> tupl
             parents[0],
         ],
     )
-    gen_vals: dict[str, None] = {}
-    co_vals: dict[str, None] = {}
+    gen_blocks: list[str] = []
+    co_blocks: list[str] = []
     for chunk in raw.split(RECORD_SEP):
         cleaned = chunk.strip("\r\n")
         if not cleaned:
@@ -130,15 +143,11 @@ def _collect_merged_branch_trailers(repo_root: Path, parents: list[str]) -> tupl
         if len(parts) != 2:
             continue
         g_raw, c_raw = parts
-        for item in g_raw.split(","):
-            val = item.strip()
-            if val:
-                gen_vals[val] = None
-        for item in c_raw.split(","):
-            val = item.strip()
-            if val:
-                co_vals[val] = None
-    return ",".join(gen_vals), ",".join(co_vals)
+        if g_raw:
+            gen_blocks.append(g_raw)
+        if c_raw:
+            co_blocks.append(c_raw)
+    return _merge_trailer_values(*gen_blocks), _merge_trailer_values(*co_blocks)
 
 
 def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
@@ -147,8 +156,8 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
     # -w: 忽略纯空白/缩进格式化噪音
     fmt = (
         f"{RECORD_SEP}%H{FIELD_SEP}%ct{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%s"
-        f"{FIELD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x2c)"
-        f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x2c)"
+        f"{FIELD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x1d)"
+        f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x1d)"
         f"{FIELD_SEP}%P"
     )
     raw = run_git(
@@ -175,16 +184,16 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
         if len(header) != 8:
             continue
         sha, ts_str, author_name, author_email, subject, generated_by, co_authored_by, parents_str = header
-        generated_by = generated_by.strip()
-        co_authored_by = co_authored_by.strip()
         parents = parents_str.strip().split()
-        # 普通 GitHub Merge Commit 不会把侧分支提交里的 trailer 复制到自身 message 上
-        if len(parents) >= 2 and (not generated_by or not co_authored_by):
+        # 普通 GitHub Merge Commit 不会把侧分支提交里的 trailer 复制到自身 message 上；
+        # 始终与侧分支 trailer 做并集合并，防止合并提交自带人类 Co-Authored-By 时吞掉侧分支 Agent 标记
+        if len(parents) >= 2:
             branch_gen, branch_co = _collect_merged_branch_trailers(repo_root, parents)
-            if not generated_by:
-                generated_by = branch_gen
-            if not co_authored_by:
-                co_authored_by = branch_co
+            generated_by = _merge_trailer_values(generated_by, branch_gen.replace("\n", TRAILER_SEP))
+            co_authored_by = _merge_trailer_values(co_authored_by, branch_co.replace("\n", TRAILER_SEP))
+        else:
+            generated_by = _merge_trailer_values(generated_by)
+            co_authored_by = _merge_trailer_values(co_authored_by)
         files, renames = _parse_numstat_z(body)
         commits.append(
             CommitRecord(
@@ -265,6 +274,14 @@ def extract_human_rework(
         raise ValueError("agent_regex must be a non-empty regular expression")
     if metric not in ("del", "max"):
         raise ValueError(f"metric must be 'del' or 'max', got {metric!r}")
+    if isinstance(since_days, bool) or not isinstance(since_days, int) or since_days < 1:
+        raise ValueError(f"since_days must be a positive integer, got {since_days!r}")
+    if isinstance(window_hours, bool) or not math.isfinite(window_hours) or window_hours <= 0:
+        raise ValueError(f"window_hours must be a finite positive number, got {window_hours!r}")
+    if isinstance(min_rework_ratio, bool) or not math.isfinite(min_rework_ratio) or not (0.0 <= min_rework_ratio <= 1.0):
+        raise ValueError(f"min_rework_ratio must be in [0.0, 1.0], got {min_rework_ratio!r}")
+    if isinstance(min_changed_lines, bool) or not isinstance(min_changed_lines, int) or min_changed_lines < 1:
+        raise ValueError(f"min_changed_lines must be a positive integer, got {min_changed_lines!r}")
     commits = parse_git_log(repo_root, since_days=since_days)
     pattern = re.compile(agent_regex)
     if subject_agent_regex is not None:
