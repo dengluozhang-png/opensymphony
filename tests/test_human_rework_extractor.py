@@ -231,3 +231,92 @@ def test_subagent_word_in_subject_is_not_agent_prefix(tmp_path: Path) -> None:
     events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
     assert len(events) == 1
     assert events[0].file_path == "worker.py"
+
+
+def test_human_subject_with_agent_file_path_or_scope_is_not_agent_commit(tmp_path: Path) -> None:
+    now = int(time.time())
+    for idx, subj in enumerate(
+        [
+            "fix: src/agent/loop.py typo",
+            "docs: update docs/agent/guide.md",
+            "fix(agent/router): rewrite timeout handler",
+            'Revert "[agent] add module"',
+            'Revert "Merge pull request #42 from octocat/agent/pr-guard"',
+        ]
+    ):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        repo, lines = _agent_module(case_dir, now, "loop.py", "lp", now - 30 * 3600)
+        edited = [f"human_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+        (repo / "loop.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+        _git(repo, ["add", "loop.py"], ts=now - 20 * 3600)
+        _git(repo, ["commit", "-m", subj], ts=now - 20 * 3600)
+
+        events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+        assert len(events) == 1, f"Subject {subj!r} was misclassified as agent commit"
+        assert events[0].file_path == "loop.py"
+
+
+def test_github_pr_merge_from_agent_branch_is_detected(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    _git(repo, ["checkout", "-b", "agent/pr-guard"], ts=now - 30 * 3600)
+    lines = [f"g_{i} = {i}" for i in range(20)]
+    (repo / "guard.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "guard.py"], ts=now - 30 * 3600)
+    _git(repo, ["commit", "-m", "impl guard"], ts=now - 30 * 3600)
+
+    _git(repo, ["checkout", "main"], ts=now - 30 * 3600)
+    _git(
+        repo,
+        ["merge", "--no-ff", "agent/pr-guard", "-m", "Merge pull request #42 from octocat/agent/pr-guard"],
+        ts=now - 30 * 3600,
+    )
+
+    edited = [f"human_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+    (repo / "guard.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "guard.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "fix guard logic"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "guard.py"
+
+
+def test_custom_agent_regex_controls_subject_matching_exclusively(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 1. 自定义 regex 应能匹配 subject 中的 [claude-code]
+    lines = [f"c_{i} = {i}" for i in range(20)]
+    (repo / "custom.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "custom.py"], ts=now - 30 * 3600)
+    _git(repo, ["commit", "-m", "[claude-code] scaffold"], ts=now - 30 * 3600)
+
+    # 2. 人类提交含 [agent] 但在 custom regex=claude-code 下不得被硬编码规则抢走
+    edited = [f"h_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+    (repo / "custom.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "custom.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "[agent] manual human rewrite"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(
+        repo,
+        since_days=30,
+        window_hours=48.0,
+        min_rework_ratio=0.30,
+        agent_regex=r"(?i)claude-code",
+    )
+    assert len(events) == 1
+    assert events[0].file_path == "custom.py"
+
+    # 3. subject_agent_regex="" 应彻底禁用 subject 匹配（不退化为匹配任意非空串）
+    events_no_subj = extract_human_rework(
+        repo,
+        since_days=30,
+        window_hours=48.0,
+        min_rework_ratio=0.30,
+        agent_regex=r"(?i)claude-code",
+        subject_agent_regex="",
+    )
+    assert events_no_subj == []

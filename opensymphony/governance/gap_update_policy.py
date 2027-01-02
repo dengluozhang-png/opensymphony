@@ -64,7 +64,7 @@ MIN_RECALL_GAIN = 0.01
 
 
 def _extract_immutable_block(text: str) -> str:
-    if IMMUTABLE_MARKER not in text:
+    if not isinstance(text, str) or IMMUTABLE_MARKER not in text:
         return ""
     return text.split(IMMUTABLE_MARKER, maxsplit=1)[1].strip()
 
@@ -77,34 +77,56 @@ def _is_valid_probability(value: float) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0.0 <= value <= 1.0
 
 
+def _canonical_json_scalar(value: object) -> object:
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value + 0.0  # 归一 -0.0 -> 0.0
+        return {"__nonfinite__": str(value)}
+    return {"__repr__": repr(value)}
+
+
 def _canonical_metric(value: object) -> object:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return value
+        f = float(value)
+        if math.isfinite(f):
+            return f + 0.0  # 归一 0 / 0.0 / -0.0
+        return {"__nonfinite__": str(f)}
+    return _canonical_json_scalar(value)
 
 
 def _compute_state_hash(proposal: GapRevisionProposal) -> str:
-    canonical_evidences = sorted(
-        {
-            (e.trace_id, e.task_id, e.root_commit, e.timestamp_epoch, e.exit_code)
-            for e in proposal.evidences
-        }
-    )
+    canonical_items: dict[str, list[object]] = {}
+    for e in proposal.evidences:
+        item: list[object] = [
+            e.trace_id.strip() if isinstance(e.trace_id, str) else _canonical_json_scalar(e.trace_id),
+            e.task_id.strip() if isinstance(e.task_id, str) else _canonical_json_scalar(e.task_id),
+            e.root_commit.strip() if isinstance(e.root_commit, str) else _canonical_json_scalar(e.root_commit),
+            _canonical_json_scalar(e.timestamp_epoch),
+            _canonical_json_scalar(e.exit_code),
+        ]
+        key = json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        canonical_items[key] = item
+    canonical_evidences = [canonical_items[k] for k in sorted(canonical_items)]
+
     m = proposal.metrics
     payload = {
-        "current_text": proposal.current_text,
-        "proposed_text": proposal.proposed_text,
+        "current_text": _canonical_json_scalar(proposal.current_text),
+        "proposed_text": _canonical_json_scalar(proposal.proposed_text),
         "metrics": {
             "baseline_recall": _canonical_metric(m.baseline_recall),
             "candidate_recall": _canonical_metric(m.candidate_recall),
             "baseline_fp_rate": _canonical_metric(m.baseline_fp_rate),
             "candidate_fp_rate": _canonical_metric(m.candidate_fp_rate),
-            "negative_sample_count": m.negative_sample_count,
-            "corpus_hash": m.corpus_hash,
+            "negative_sample_count": _canonical_json_scalar(m.negative_sample_count),
+            "corpus_hash": _canonical_json_scalar(m.corpus_hash),
         },
         "evidences": canonical_evidences,
     }
-    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -133,25 +155,37 @@ def evaluate_gap_update(proposal: GapRevisionProposal) -> PolicyResult:
 
     # Gate 3: 跨任务、跨提交、去重 trace 复现门禁
     if any(
-        not e.trace_id.strip() or not e.task_id.strip() or not e.root_commit.strip()
+        not isinstance(e.trace_id, str)
+        or not isinstance(e.task_id, str)
+        or not isinstance(e.root_commit, str)
+        or not e.trace_id.strip()
+        or not e.task_id.strip()
+        or not e.root_commit.strip()
         for e in proposal.evidences
     ):
         return PolicyResult(
             PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE,
-            "存在空的 trace_id / task_id / root_commit，触发 Fail-Closed 拒止。",
+            "存在空的或非字符串类型的 trace_id / task_id / root_commit，触发 Fail-Closed 拒止。",
             state_hash,
         )
 
-    if any(not _is_strict_int(e.timestamp_epoch) for e in proposal.evidences):
+    if any(not _is_strict_int(e.timestamp_epoch) or e.timestamp_epoch < 0 for e in proposal.evidences):
         return PolicyResult(
             PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE,
-            "存在非整数或 bool 类型的 timestamp_epoch，触发 Fail-Closed 拒止。",
+            "存在非负整数以外类型的 timestamp_epoch，触发 Fail-Closed 拒止。",
             state_hash,
         )
 
-    distinct_traces = {e.trace_id for e in proposal.evidences}
-    distinct_tasks = {e.task_id for e in proposal.evidences}
-    distinct_commits = {e.root_commit for e in proposal.evidences}
+    if any(e.exit_code is not None and not _is_strict_int(e.exit_code) for e in proposal.evidences):
+        return PolicyResult(
+            PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE,
+            "存在非法类型的 exit_code，触发 Fail-Closed 拒止。",
+            state_hash,
+        )
+
+    distinct_traces = {e.trace_id.strip() for e in proposal.evidences}
+    distinct_tasks = {e.task_id.strip() for e in proposal.evidences}
+    distinct_commits = {e.root_commit.strip() for e in proposal.evidences}
     if (
         len(distinct_traces) < MIN_DISTINCT_TASKS
         or len(distinct_tasks) < MIN_DISTINCT_TASKS
@@ -173,7 +207,7 @@ def evaluate_gap_update(proposal: GapRevisionProposal) -> PolicyResult:
 
     # Gate 4: 语料哈希校验 + 数值合法性（防 NaN/越界绕过）+ 精确率/召回率回测门禁
     m = proposal.metrics
-    if not SHA256_HEX_RE.match(m.corpus_hash):
+    if not isinstance(m.corpus_hash, str) or not SHA256_HEX_RE.match(m.corpus_hash):
         return PolicyResult(
             PolicyVerdict.REJECT_PRECISION_REGRESSION,
             "回测语料 corpus_hash 缺失或非合法 64 位 SHA-256，拒绝无溯源放行。",
