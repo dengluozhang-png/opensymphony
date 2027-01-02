@@ -37,6 +37,7 @@ Live run (reads API keys strictly from env vars; never logged or saved):
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import csv
 import io
@@ -163,6 +164,9 @@ class CaseOutcome:
     passed: bool = False
     scores: tuple[int, ...] = ()
     code_exec_failed: bool = False
+    code_exec_attempts: int = 0
+    code_exec_repaired: bool = False
+    code_exec_error: str = ""
     worker_truncated: bool = False
     judge_schema_error: bool = False
     api_error: bool = False
@@ -191,6 +195,7 @@ class ArmSummary:
     exec_ok_n: int = 0
     exec_ok_mean_score: float = 0.0
     code_exec_errors: int = 0
+    code_exec_repaired_count: int = 0
     truncated_count: int = 0
     judge_schema_errors: int = 0
     api_errors: int = 0
@@ -492,6 +497,24 @@ def extract_python_code(text: str) -> str:
     return text.strip()
 
 
+def build_code_repair_user_prompt(
+    case: CausalPitfallCase,
+    prev_code: str,
+    exec_err: str,
+) -> str:
+    cols = ", ".join(case.columns)
+    err_tail = (exec_err or "").strip()[-1500:]
+    return (
+        "Your previous Python script for analyzing `data.csv` failed to execute.\n"
+        f"Exact CSV columns: {cols}\n\n"
+        f"Previous script:\n```python\n{prev_code.strip()}\n```\n\n"
+        f"Execution error:\n```\n{err_tail}\n```\n\n"
+        "Fix the root cause and return ONE complete, runnable Python script in a single "
+        "```python ... ``` block that reads `data.csv` from the current directory and prints "
+        "the required causal estimates and diagnostic checks."
+    )
+
+
 def run_isolated_python(
     code: str,
     csv_path: Path,
@@ -502,6 +525,11 @@ def run_isolated_python(
     encoded = code.encode("utf-8", errors="strict")
     if len(encoded) > MAX_CODE_BYTES:
         return False, "", f"code exceeds {MAX_CODE_BYTES} bytes"
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        line_info = f"line {exc.lineno}" if exc.lineno else "unknown line"
+        return False, "", f"SyntaxError ({line_info}): {exc.msg}"
 
     with tempfile.TemporaryDirectory(prefix="cp_exec_") as tmp:
         tmp_path = Path(tmp)
@@ -715,6 +743,7 @@ def summarize_arm(
         cases_total=len(outcomes),
         cases_scored=len(scored),
         code_exec_errors=sum(1 for o in outcomes if o.code_exec_failed),
+        code_exec_repaired_count=sum(1 for o in outcomes if o.code_exec_repaired),
         truncated_count=sum(1 for o in outcomes if o.worker_truncated),
         judge_schema_errors=sum(1 for o in outcomes if o.judge_schema_error),
         api_errors=sum(1 for o in outcomes if o.api_error),
@@ -885,6 +914,7 @@ def run_single_case(
     worker_max_tokens: int = 4096,
     disable_thinking: bool = False,
     code_timeout_s: float = CODE_TIMEOUT_S,
+    max_code_retries: int = 0,
     cached_worker: CaseOutcome | None = None,
 ) -> CaseOutcome:
     t0 = time.monotonic()
@@ -899,9 +929,11 @@ def run_single_case(
     if mode == "mock":
         if protocol == "code_assisted":
             code = extract_python_code(_mock_code_for_case(case))
+            outcome.code_exec_attempts = 1
             ok, _out, err = run_isolated_python(code, case.csv_path, timeout_s=code_timeout_s)
             if not ok:
                 outcome.code_exec_failed = True
+                outcome.code_exec_error = _redact_secrets(err, secrets)[:240]
                 outcome.error = err[:200]
         scores = _mock_scores(arm, case)
         outcome.scores = scores
@@ -921,6 +953,9 @@ def run_single_case(
             reply = cached_worker.worker_reply
             outcome.worker_reply = reply
             outcome.code_exec_failed = cached_worker.code_exec_failed
+            outcome.code_exec_attempts = cached_worker.code_exec_attempts
+            outcome.code_exec_repaired = cached_worker.code_exec_repaired
+            outcome.code_exec_error = cached_worker.code_exec_error
             outcome.worker_truncated = cached_worker.worker_truncated
             outcome.worker_prompt_tokens = cached_worker.worker_prompt_tokens
             outcome.worker_cached_tokens = cached_worker.worker_cached_tokens
@@ -959,6 +994,7 @@ def run_single_case(
                 outcome.worker_prompt_tokens += pt1
                 outcome.worker_cached_tokens += c1
                 outcome.worker_completion_tokens += ct1
+                any_trunc = fin1 == "length"
                 with spend_lock:
                     spent_usd[0] += _estimate_cost(pt1, c1, ct1, price_in, price_out)
                 if not code_reply.strip():
@@ -967,7 +1003,42 @@ def run_single_case(
                 ok, exec_out, exec_err = run_isolated_python(
                     code_text, case.csv_path, timeout_s=code_timeout_s
                 )
+                outcome.code_exec_attempts = 1
+                retries_left = max(0, max_code_retries)
+                while not ok and retries_left > 0:
+                    with spend_lock:
+                        if spent_usd[0] >= max_budget_usd:
+                            break
+                    repair_prompt = build_code_repair_user_prompt(case, code_text, exec_err)
+                    rep_reply, rpt, rc, rct, rfin = _call_chat_completion(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        system_prompt=sys_prompt,
+                        user_prompt=repair_prompt,
+                        max_tokens=worker_max_tokens,
+                        extra_body=worker_extra,
+                    )
+                    outcome.worker_prompt_tokens += rpt
+                    outcome.worker_cached_tokens += rc
+                    outcome.worker_completion_tokens += rct
+                    any_trunc = any_trunc or (rfin == "length")
+                    with spend_lock:
+                        spent_usd[0] += _estimate_cost(rpt, rc, rct, price_in, price_out)
+                    if not rep_reply.strip():
+                        break
+                    code_text = extract_python_code(rep_reply)
+                    ok, exec_out, exec_err = run_isolated_python(
+                        code_text, case.csv_path, timeout_s=code_timeout_s
+                    )
+                    outcome.code_exec_attempts += 1
+                    retries_left -= 1
+                    if ok:
+                        outcome.code_exec_repaired = True
+
                 outcome.code_exec_failed = not ok
+                if not ok:
+                    outcome.code_exec_error = _redact_secrets(exec_err, secrets)[:240]
                 interp_prompt = build_interpret_user_prompt(case, code_text, exec_out, exec_err, ok)
                 reply, pt2, c2, ct2, fin2 = _call_chat_completion(
                     base_url=base_url,
@@ -981,7 +1052,7 @@ def run_single_case(
                 outcome.worker_prompt_tokens += pt2
                 outcome.worker_cached_tokens += c2
                 outcome.worker_completion_tokens += ct2
-                outcome.worker_truncated = fin1 == "length" or fin2 == "length"
+                outcome.worker_truncated = any_trunc or (fin2 == "length")
                 with spend_lock:
                     spent_usd[0] += _estimate_cost(pt2, c2, ct2, price_in, price_out)
 
@@ -1095,6 +1166,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--code-timeout", type=float, default=CODE_TIMEOUT_S)
+    parser.add_argument(
+        "--max-code-retries",
+        type=int,
+        default=0,
+        help="Optional deterministic self-repair retries when generated Python fails syntax/exec (default: 0)",
+    )
     parser.add_argument("--max-budget-usd", type=float, default=2.00)
     parser.add_argument("--checkpoint", type=Path, default=None, help="JSONL checkpoint for incremental save & resume")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -1145,6 +1222,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raw_o["scores"] = tuple(raw_o.get("scores", ()))
                 raw_o.setdefault("worker_reply", "")
                 raw_o.setdefault("worker_truncated", False)
+                raw_o.setdefault("code_exec_attempts", 0)
+                raw_o.setdefault("code_exec_repaired", False)
+                raw_o.setdefault("code_exec_error", "")
                 out_obj = CaseOutcome(**raw_o)
             except (json.JSONDecodeError, KeyError, TypeError):
                 continue
@@ -1225,6 +1305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         worker_max_tokens=args.max_tokens,
                         disable_thinking=args.disable_thinking,
                         code_timeout_s=args.code_timeout,
+                        max_code_retries=args.max_code_retries,
                         cached_worker=cached_workers.get((arm, case.case_id)),
                     ): case
                     for case in todo_cases

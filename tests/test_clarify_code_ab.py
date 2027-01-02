@@ -325,3 +325,36 @@ def test_small_cluster_pooling_in_paired_comparisons() -> None:
     assert "tkqr_cluster_pooled_sign_p_holm" in c
     assert "ora_cluster_pooled_sign_p_holm" in c
 
+
+def test_themis_focused_opt_in_arm(tmp_path: Path) -> None:
+    assert "themis_focused" not in ccb.DEFAULT_ARMS
+    assert "themis_focused" in ccb.ALL_ARMS
+    prompt = ccb.build_arm_system_prompt("themis_focused")
+    assert "Targeted Ambiguity Check" in prompt
+    ratio = len(ccb.THEMIS_FOCUSED_PREFIX.split()) / max(1, len(ccb.GENERIC_ARCHITECT_PREFIX.split()))
+    assert 0.6 <= ratio <= 1.6, f"themis_focused not length-matched to generic_architect: {ratio:.2f}"
+
+    data = _write_synthetic_ccb(tmp_path)
+    out_json = tmp_path / "focused.json"
+    rc = ccb.main(
+        [
+            "--mode",
+            "mock",
+            "--data-path",
+            str(data),
+            "--stratified-n",
+            "6",
+            "--arms",
+            "bare,v02_themis,themis_focused",
+            "--format",
+            "json",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "themis_focused" in payload["summaries"]
+    assert "themis_focused_vs_bare" in payload["comparisons_vs_bare"]
+
+
