@@ -429,3 +429,72 @@ def test_invalid_metric_raises_value_error(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, now - 5 * 86400)
     with pytest.raises(ValueError, match="metric"):
         extract_human_rework(repo, metric="avg")  # type: ignore[arg-type]
+
+
+def test_merge_commit_inherits_side_branch_trailers(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 模拟真实 GitHub PR Merge Commit：分支名中性、合并消息中性，trailer 仅存在于侧分支提交中
+    for idx, trailer in enumerate(
+        [
+            "Generated-By: opensymphony-agent",
+            "Co-Authored-By: opensymphony-agent <agent@example.com>",
+        ]
+    ):
+        branch = f"feat/neutral-{idx}"
+        fname = f"merged_{idx}.py"
+        _git(repo, ["checkout", "-b", branch], ts=now - 30 * 3600)
+        lines = [f"m_{i} = {i}" for i in range(40)]
+        (repo / fname).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _git(repo, ["add", fname], ts=now - 30 * 3600)
+        _git(repo, ["commit", "-m", f"feat: neutral change {idx}\n\n{trailer}"], ts=now - 30 * 3600)
+
+        _git(repo, ["checkout", "main"], ts=now - 30 * 3600)
+        _git(
+            repo,
+            ["merge", "--no-ff", branch, "-m", f"Merge pull request #{10 + idx} from org/{branch}"],
+            ts=now - 30 * 3600,
+        )
+
+        # 10h 后人类重写 6/40 = 0.15
+        edited = [f"fix_{i} = {i}" if i < 6 else lines[i] for i in range(40)]
+        (repo / fname).write_text("\n".join(edited) + "\n", encoding="utf-8")
+        _git(repo, ["add", fname], ts=now - 20 * 3600)
+        _git(repo, ["commit", "-m", f"fix: rework {fname}"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0)
+    assert {e.file_path for e in events} == {"merged_0.py", "merged_1.py"}
+    assert all(e.deletion_ratio == 0.15 for e in events)
+
+
+def test_merge_commit_does_not_leak_trailers_from_main_history(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 先在 main 上有一笔带 Generated-By 的 Agent 提交
+    (repo / "agent_file.py").write_text("a = 1\n", encoding="utf-8")
+    _git(repo, ["add", "agent_file.py"], ts=now - 40 * 3600)
+    _git(repo, ["commit", "-m", "agent commit\n\nGenerated-By: opensymphony-agent"], ts=now - 40 * 3600)
+
+    # 随后纯人类侧分支（无任何 trailer）合入 main，不应被 main 历史污染为 Agent 提交
+    _git(repo, ["checkout", "-b", "feat/human-only"], ts=now - 30 * 3600)
+    lines = [f"h_{i} = {i}" for i in range(40)]
+    (repo / "human_mod.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "human_mod.py"], ts=now - 30 * 3600)
+    _git(repo, ["commit", "-m", "feat: pure human work"], ts=now - 30 * 3600)
+
+    _git(repo, ["checkout", "main"], ts=now - 30 * 3600)
+    _git(
+        repo,
+        ["merge", "--no-ff", "feat/human-only", "-m", "Merge pull request #77 from org/feat/human-only"],
+        ts=now - 30 * 3600,
+    )
+
+    edited = [f"h2_{i} = {i}" if i < 10 else lines[i] for i in range(40)]
+    (repo / "human_mod.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "human_mod.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "refactor human module"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0)
+    assert events == []
