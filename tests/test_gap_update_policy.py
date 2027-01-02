@@ -181,3 +181,67 @@ def test_reject_burst_overfit() -> None:
 def test_reject_precision_regression_and_invalid_metrics(metrics: BacktestMetrics) -> None:
     res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, make_evidences(), metrics))
     assert res.verdict == PolicyVerdict.REJECT_PRECISION_REGRESSION
+
+
+def test_state_hash_binds_metrics_and_deduplicates_evidences() -> None:
+    ev = make_evidences()
+    p1 = GapRevisionProposal(
+        BASE_DEFINITION,
+        VALID_PROPOSED,
+        ev,
+        make_metrics(baseline_recall=0.50, candidate_recall=0.90, baseline_fp_rate=0.05, candidate_fp_rate=0.06, negative_sample_count=50),
+    )
+    p2 = GapRevisionProposal(
+        BASE_DEFINITION,
+        VALID_PROPOSED,
+        ev,
+        make_metrics(baseline_recall=0.50, candidate_recall=0.52, baseline_fp_rate=0.05, candidate_fp_rate=0.07, negative_sample_count=20),
+    )
+    p_dup_ev = GapRevisionProposal(
+        BASE_DEFINITION,
+        VALID_PROPOSED,
+        ev + (ev[0],),
+        make_metrics(baseline_recall=0.50, candidate_recall=0.90, baseline_fp_rate=0.05, candidate_fp_rate=0.06, negative_sample_count=50),
+    )
+    p_int_float_equiv = GapRevisionProposal(
+        BASE_DEFINITION,
+        VALID_PROPOSED,
+        ev,
+        make_metrics(baseline_recall=0, candidate_recall=1, baseline_fp_rate=0, candidate_fp_rate=0),  # type: ignore[arg-type]
+    )
+    p_float_equiv = GapRevisionProposal(
+        BASE_DEFINITION,
+        VALID_PROPOSED,
+        ev,
+        make_metrics(baseline_recall=0.0, candidate_recall=1.0, baseline_fp_rate=0.0, candidate_fp_rate=0.0),
+    )
+
+    r1 = evaluate_gap_update(p1)
+    r2 = evaluate_gap_update(p2)
+    r_dup = evaluate_gap_update(p_dup_ev)
+    assert r1.verdict == PolicyVerdict.READY_FOR_HITL
+    assert r2.verdict == PolicyVerdict.READY_FOR_HITL
+    assert r1.state_hash != r2.state_hash
+    assert r1.state_hash == r_dup.state_hash
+    assert evaluate_gap_update(p_int_float_equiv).state_hash == evaluate_gap_update(p_float_equiv).state_hash
+
+
+@pytest.mark.parametrize("bad_count", [math.inf, 25.5, True, False])
+def test_reject_non_strict_int_negative_sample_count(bad_count: object) -> None:
+    metrics = make_metrics(negative_sample_count=bad_count)  # type: ignore[arg-type]
+    res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, make_evidences(), metrics))
+    assert res.verdict == PolicyVerdict.REJECT_PRECISION_REGRESSION
+
+
+@pytest.mark.parametrize("bad_ts", [False, True, 1_767_225_600.5])
+def test_reject_non_strict_int_timestamp_epoch(bad_ts: object) -> None:
+    ev = list(make_evidences())
+    ev[0] = GapEvidence(
+        trace_id=ev[0].trace_id,
+        task_id=ev[0].task_id,
+        root_commit=ev[0].root_commit,
+        timestamp_epoch=bad_ts,  # type: ignore[arg-type]
+        exit_code=ev[0].exit_code,
+    )
+    res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, tuple(ev), make_metrics()))
+    assert res.verdict == PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE

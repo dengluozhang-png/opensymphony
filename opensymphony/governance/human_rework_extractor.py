@@ -148,11 +148,18 @@ def get_file_line_count(repo_root: Path, commit_sha: str, file_path: str) -> int
     return len(res.stdout.splitlines())
 
 
+DEFAULT_AGENT_REGEX = r"(?i)(agent/|opensymphony|bot\]|\[agent\])"
+SUBJECT_AGENT_MARKER_RE = re.compile(r"(?i)(\[agent\]|bot\]|(?:^|[\s'\"(/])agent/)")
+
+
 def is_agent_commit(commit: CommitRecord, agent_pattern: re.Pattern[str]) -> bool:
     if commit.generated_by and agent_pattern.search(commit.generated_by):
         return True
-    haystack = f"{commit.author_name} {commit.author_email} {commit.subject}"
-    return bool(agent_pattern.search(haystack))
+    identity = f"{commit.author_name} {commit.author_email}"
+    if agent_pattern.search(identity):
+        return True
+    # Subject 仅认显式 Agent 标签/分支前缀，避免人类提交提及 "opensymphony" 被误判为 Agent 提交
+    return bool(SUBJECT_AGENT_MARKER_RE.search(commit.subject))
 
 
 def extract_human_rework(
@@ -162,7 +169,7 @@ def extract_human_rework(
     window_hours: float = 48.0,
     min_rework_ratio: float = 0.30,
     min_changed_lines: int = 5,
-    agent_regex: str = r"(?i)(agent/|opensymphony|bot\]|\[agent\])",
+    agent_regex: str = DEFAULT_AGENT_REGEX,
 ) -> list[ReworkEvent]:
     commits = parse_git_log(repo_root, since_days=since_days)
     pattern = re.compile(agent_regex)
@@ -234,7 +241,7 @@ def main() -> int:
     parser.add_argument("--since-days", type=int, default=30)
     parser.add_argument("--window-hours", type=float, default=48.0)
     parser.add_argument("--min-ratio", type=float, default=0.30)
-    parser.add_argument("--agent-regex", type=str, default=r"(?i)(agent/|opensymphony|bot\]|\[agent\])")
+    parser.add_argument("--agent-regex", type=str, default=DEFAULT_AGENT_REGEX)
     args = parser.parse_args()
 
     events = extract_human_rework(
