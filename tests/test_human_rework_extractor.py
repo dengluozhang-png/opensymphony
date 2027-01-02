@@ -201,3 +201,33 @@ def test_generated_by_trailer_detects_squash_merge(tmp_path: Path) -> None:
     assert len(events) == 1
     assert events[0].file_path == "squash.py"
     assert events[0].human_rework_ratio == 0.5
+
+
+def test_human_subject_mentioning_opensymphony_is_not_agent_commit(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo, lines = _agent_module(tmp_path, now, "service.py", "svc", now - 30 * 3600)
+
+    # 人类返工提交标题含 opensymphony，不得被误判为 Agent 提交而吞掉返工信号
+    edited = [f"human_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+    (repo / "service.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "service.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "fix: opensymphony readme typo and rewrite service"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "service.py"
+    assert events[0].human_rework_ratio == 0.5
+
+
+def test_subagent_word_in_subject_is_not_agent_prefix(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo, lines = _agent_module(tmp_path, now, "worker.py", "wk", now - 30 * 3600)
+
+    edited = [f"human_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+    (repo / "worker.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "worker.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "fix(subagent/router): rewrite worker"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "worker.py"

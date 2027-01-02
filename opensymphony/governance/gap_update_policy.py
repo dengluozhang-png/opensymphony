@@ -69,19 +69,39 @@ def _extract_immutable_block(text: str) -> str:
     return text.split(IMMUTABLE_MARKER, maxsplit=1)[1].strip()
 
 
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _is_valid_probability(value: float) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0.0 <= value <= 1.0
 
 
+def _canonical_metric(value: object) -> object:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return value
+
+
 def _compute_state_hash(proposal: GapRevisionProposal) -> str:
     canonical_evidences = sorted(
-        (e.trace_id, e.task_id, e.root_commit, e.timestamp_epoch, e.exit_code)
-        for e in proposal.evidences
+        {
+            (e.trace_id, e.task_id, e.root_commit, e.timestamp_epoch, e.exit_code)
+            for e in proposal.evidences
+        }
     )
+    m = proposal.metrics
     payload = {
         "current_text": proposal.current_text,
         "proposed_text": proposal.proposed_text,
-        "corpus_hash": proposal.metrics.corpus_hash,
+        "metrics": {
+            "baseline_recall": _canonical_metric(m.baseline_recall),
+            "candidate_recall": _canonical_metric(m.candidate_recall),
+            "baseline_fp_rate": _canonical_metric(m.baseline_fp_rate),
+            "candidate_fp_rate": _canonical_metric(m.candidate_fp_rate),
+            "negative_sample_count": m.negative_sample_count,
+            "corpus_hash": m.corpus_hash,
+        },
         "evidences": canonical_evidences,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -119,6 +139,13 @@ def evaluate_gap_update(proposal: GapRevisionProposal) -> PolicyResult:
         return PolicyResult(
             PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE,
             "存在空的 trace_id / task_id / root_commit，触发 Fail-Closed 拒止。",
+            state_hash,
+        )
+
+    if any(not _is_strict_int(e.timestamp_epoch) for e in proposal.evidences):
+        return PolicyResult(
+            PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE,
+            "存在非整数或 bool 类型的 timestamp_epoch，触发 Fail-Closed 拒止。",
             state_hash,
         )
 
@@ -160,6 +187,13 @@ def evaluate_gap_update(proposal: GapRevisionProposal) -> PolicyResult:
         return PolicyResult(
             PolicyVerdict.REJECT_PRECISION_REGRESSION,
             "回测指标包含 NaN、Inf 或超出 [0.0, 1.0] 的非法数值，触发 Fail-Closed 拒止。",
+            state_hash,
+        )
+
+    if not _is_strict_int(m.negative_sample_count):
+        return PolicyResult(
+            PolicyVerdict.REJECT_PRECISION_REGRESSION,
+            "黄金负样本数必须为非 bool 整数，触发 Fail-Closed 拒止。",
             state_hash,
         )
 
