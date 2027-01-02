@@ -347,3 +347,85 @@ def test_empty_agent_regex_raises_value_error(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, now - 5 * 86400)
     with pytest.raises(ValueError, match="non-empty"):
         extract_human_rework(repo, agent_regex="")
+
+
+def test_co_authored_by_trailer_detects_agent_and_ignores_human(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    lines = [f"v_{i} = {i}" for i in range(40)]
+    (repo / "mod.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "mod.py"], ts=now - 30 * 3600)
+    _git(
+        repo,
+        ["commit", "-m", "feat: add module\n\nCo-Authored-By: opensymphony-agent <agent@example.com>"],
+        ts=now - 30 * 3600,
+    )
+
+    # Human pair-programmer co-author must NOT be treated as an agent commit
+    edited = [f"h_{i} = {i}" if i < 6 else lines[i] for i in range(40)]
+    (repo / "mod.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "mod.py"], ts=now - 20 * 3600)
+    _git(
+        repo,
+        ["commit", "-m", "fix: rewrite broken loop\n\nCo-Authored-By: Alice <alice@example.com>"],
+        ts=now - 20 * 3600,
+    )
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0)
+    assert len(events) == 1
+    assert events[0].file_path == "mod.py"
+    assert events[0].human_rework_ratio == 0.15
+    assert events[0].deletion_ratio == 0.15
+    assert events[0].max_ratio == 0.15
+    assert events[0].deleted_lines == 6
+    assert events[0].added_lines == 6
+    assert events[0].base_lines == 40
+    assert events[0].metric == "del"
+
+
+def test_deletion_metric_ignores_pure_addition_and_catches_review_fix(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 1. Pure test/feature expansion (+30/-0 on 20-line file) -> ignored by default del metric, caught by max
+    small = [f"t_{i} = {i}" for i in range(20)]
+    (repo / "test_x.py").write_text("\n".join(small) + "\n", encoding="utf-8")
+    _git(repo, ["add", "test_x.py"], ts=now - 30 * 3600)
+    _git(repo, ["commit", "-m", "add tests\n\nGenerated-By: opensymphony-agent"], ts=now - 30 * 3600)
+
+    expanded = small + [f"extra_{i} = {i}" for i in range(30)]
+    (repo / "test_x.py").write_text("\n".join(expanded) + "\n", encoding="utf-8")
+    _git(repo, ["add", "test_x.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "add more regression tests"], ts=now - 20 * 3600)
+
+    # 2. Realistic review fix on 200-line file (+60/-25 -> del_ratio=0.125, max_ratio=0.30)
+    big = [f"line_{i} = {i}" for i in range(200)]
+    (repo / "core.py").write_text("\n".join(big) + "\n", encoding="utf-8")
+    _git(repo, ["add", "core.py"], ts=now - 30 * 3600)
+    _git(repo, ["commit", "-m", "add core\n\nGenerated-By: opensymphony-agent"], ts=now - 30 * 3600)
+
+    fixed = [f"fix_{i} = {i}" for i in range(60)] + big[25:]
+    (repo / "core.py").write_text("\n".join(fixed) + "\n", encoding="utf-8")
+    _git(repo, ["add", "core.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "fix core edge cases"], ts=now - 20 * 3600)
+
+    del_events = extract_human_rework(repo, since_days=30, window_hours=48.0)
+    assert [e.file_path for e in del_events] == ["core.py"]
+    assert del_events[0].human_rework_ratio == 0.125
+    assert del_events[0].deletion_ratio == 0.125
+    assert del_events[0].max_ratio == 0.3
+    assert del_events[0].added_lines == 60
+    assert del_events[0].deleted_lines == 25
+    assert del_events[0].base_lines == 200
+    assert del_events[0].metric == "del"
+
+    max_events = extract_human_rework(repo, since_days=30, window_hours=48.0, metric="max", min_rework_ratio=0.30)
+    assert {e.file_path for e in max_events} == {"test_x.py", "core.py"}
+
+
+def test_invalid_metric_raises_value_error(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+    with pytest.raises(ValueError, match="metric"):
+        extract_human_rework(repo, metric="avg")  # type: ignore[arg-type]

@@ -5,7 +5,7 @@
 2. **Root cause over patches**: No symptom-hiding hacks; require human sign-off before cross-module refactoring.
 3. **Shift Left**: Convert repeated bugs into tests, lint, or CI checks—never duplicate enforceable rules in markdown.
 4. **Empirical gate**: Never claim done/fixed without real command output, exit codes, or diff inspection; reject proxy metrics and vacuously true tests.
-5. **Single-writer**: Confirm before destructive ops, external writes, or pushes to `main`.
+5. **Single-writer**: Confirm before destructive ops, external writes, or pushes to `main`. Add `Generated-By: opensymphony-agent` trailer to agent-authored commits for rework telemetry.
 6. **Catch-up summary**: For multi-step work, lead with **Verified Done / Blockers / Decisions Needed**.
 
 ## Verification Gate (matches `.github/workflows/ci.yml`)

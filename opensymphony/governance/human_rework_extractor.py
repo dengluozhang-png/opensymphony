@@ -7,6 +7,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Literal
 
 RECORD_SEP = "\x1e"
 FIELD_SEP = "\x1f"
@@ -22,6 +23,7 @@ class CommitRecord:
     generated_by: str
     files: dict[str, tuple[int, int]]  # path(重命名取新路径) -> (added, deleted)
     renames: dict[str, str] = field(default_factory=dict)  # new_path -> old_path
+    co_authored_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,12 @@ class ReworkEvent:
     human_commit: str
     human_rework_ratio: float
     hours_since_agent: float
+    deletion_ratio: float = 0.0
+    max_ratio: float = 0.0
+    added_lines: int = 0
+    deleted_lines: int = 0
+    base_lines: int = 0
+    metric: str = "del"
 
 
 def run_git(repo_root: Path, args: list[str]) -> str:
@@ -93,6 +101,7 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
     fmt = (
         f"{RECORD_SEP}%H{FIELD_SEP}%ct{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%s"
         f"{FIELD_SEP}%(trailers:key=Generated-By,valueonly,separator=%x2c)"
+        f"{FIELD_SEP}%(trailers:key=Co-Authored-By,valueonly,separator=%x2c)"
     )
     raw = run_git(
         repo_root,
@@ -114,10 +123,10 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
         if not chunk.strip("\r\n\0"):
             continue
         header_str, _, body = chunk.partition("\0")
-        header = header_str.split(FIELD_SEP, maxsplit=5)
-        if len(header) != 6:
+        header = header_str.split(FIELD_SEP, maxsplit=6)
+        if len(header) != 7:
             continue
-        sha, ts_str, author_name, author_email, subject, generated_by = header
+        sha, ts_str, author_name, author_email, subject, generated_by, co_authored_by = header
         files, renames = _parse_numstat_z(body)
         commits.append(
             CommitRecord(
@@ -129,6 +138,7 @@ def parse_git_log(repo_root: Path, since_days: int) -> list[CommitRecord]:
                 generated_by=generated_by.strip(),
                 files=files,
                 renames=renames,
+                co_authored_by=co_authored_by.strip(),
             )
         )
     return commits
@@ -159,12 +169,18 @@ DEFAULT_SUBJECT_AGENT_REGEX = (
 DEFAULT_SUBJECT_AGENT_PATTERN = re.compile(DEFAULT_SUBJECT_AGENT_REGEX)
 
 
+DEFAULT_MIN_REWORK_RATIO = 0.05
+DEFAULT_METRIC: Literal["del", "max"] = "del"
+
+
 def is_agent_commit(
     commit: CommitRecord,
     agent_pattern: re.Pattern[str],
     subject_pattern: re.Pattern[str] | None = None,
 ) -> bool:
     if commit.generated_by and agent_pattern.search(commit.generated_by):
+        return True
+    if commit.co_authored_by and agent_pattern.search(commit.co_authored_by):
         return True
     identity = f"{commit.author_name} {commit.author_email}"
     if agent_pattern.search(identity):
@@ -181,13 +197,16 @@ def extract_human_rework(
     *,
     since_days: int = 30,
     window_hours: float = 48.0,
-    min_rework_ratio: float = 0.30,
+    min_rework_ratio: float = DEFAULT_MIN_REWORK_RATIO,
     min_changed_lines: int = 5,
+    metric: Literal["del", "max"] = DEFAULT_METRIC,
     agent_regex: str = DEFAULT_AGENT_REGEX,
     subject_agent_regex: str | None = None,
 ) -> list[ReworkEvent]:
     if not agent_regex:
         raise ValueError("agent_regex must be a non-empty regular expression")
+    if metric not in ("del", "max"):
+        raise ValueError(f"metric must be 'del' or 'max', got {metric!r}")
     commits = parse_git_log(repo_root, since_days=since_days)
     pattern = re.compile(agent_regex)
     if subject_agent_regex is not None:
@@ -228,13 +247,18 @@ def extract_human_rework(
                     last_agent_touch[path] = touch
                 continue
 
-            # 使用 max(added, deleted) 消除原地改写一行被重复计为 1 add + 1 del 的双倍虚高
-            changed_lines = max(added, deleted)
+            # 默认按 deleted/base_lines 衡量破坏性返工，避免纯扩功能/补测试误报；max 口径保留用于对照
+            changed_lines = deleted if metric == "del" else max(added, deleted)
+            base_lines = 0
+            del_ratio = 0.0
+            max_ratio = 0.0
             ratio = 0.0
             if changed_lines >= min_changed_lines:
                 base_lines = get_file_line_count(repo_root, agent_c.sha, base_path)
                 if base_lines > 0:
-                    ratio = round(min(changed_lines / base_lines, 1.0), 4)
+                    del_ratio = round(min(deleted / base_lines, 1.0), 4)
+                    max_ratio = round(min(max(added, deleted) / base_lines, 1.0), 4)
+                    ratio = del_ratio if metric == "del" else max_ratio
 
             if ratio >= min_rework_ratio:
                 events.append(
@@ -249,6 +273,12 @@ def extract_human_rework(
                         human_commit=c.sha,
                         human_rework_ratio=ratio,
                         hours_since_agent=round(delta_sec / 3600.0, 2),
+                        deletion_ratio=del_ratio,
+                        max_ratio=max_ratio,
+                        added_lines=added,
+                        deleted_lines=deleted,
+                        base_lines=base_lines,
+                        metric=metric,
                     )
                 )
                 last_agent_touch.pop(path, None)  # 已消费，防重复计数
@@ -263,7 +293,9 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, default=Path("."), help="Path to git repository.")
     parser.add_argument("--since-days", type=int, default=30)
     parser.add_argument("--window-hours", type=float, default=48.0)
-    parser.add_argument("--min-ratio", type=float, default=0.30)
+    parser.add_argument("--min-ratio", type=float, default=DEFAULT_MIN_REWORK_RATIO)
+    parser.add_argument("--min-lines", type=int, default=5)
+    parser.add_argument("--metric", choices=("del", "max"), default=DEFAULT_METRIC)
     parser.add_argument("--agent-regex", type=str, default=DEFAULT_AGENT_REGEX)
     parser.add_argument("--subject-agent-regex", type=str, default=None)
     args = parser.parse_args()
@@ -273,6 +305,8 @@ def main() -> int:
         since_days=args.since_days,
         window_hours=args.window_hours,
         min_rework_ratio=args.min_ratio,
+        min_changed_lines=args.min_lines,
+        metric=args.metric,
         agent_regex=args.agent_regex,
         subject_agent_regex=args.subject_agent_regex,
     )
