@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from opensymphony.governance.human_rework_extractor import extract_human_rework
+
+
+def _git(repo: Path, args: list[str], *, ts: int | None = None, author: str = "Human Dev <human@example.com>") -> str:
+    env = os.environ.copy()
+    if ts is not None:
+        env["GIT_AUTHOR_DATE"] = f"{ts} +0000"
+        env["GIT_COMMITTER_DATE"] = f"{ts} +0000"
+    name, email = author.split(" <")
+    email = email.rstrip(">")
+    env["GIT_AUTHOR_NAME"] = name
+    env["GIT_AUTHOR_EMAIL"] = email
+    env["GIT_COMMITTER_NAME"] = name
+    env["GIT_COMMITTER_EMAIL"] = email
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_repo(tmp_path: Path, base_ts: int) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, ["init", "-b", "main"], ts=base_ts)
+    (repo / "README.md").write_text("# init\n", encoding="utf-8")
+    _git(repo, ["add", "."], ts=base_ts)
+    _git(repo, ["commit", "-m", "initial commit"], ts=base_ts)
+    return repo
+
+
+def test_pr_merge_commit_triggers_human_rework(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 在 agent/* 分支提交 20 行代码并 --no-ff 合并进 main（模拟标准 PR 合并）
+    _git(repo, ["checkout", "-b", "agent/feat-guard"], ts=now - 2 * 86400)
+    lines = [f"line_{i} = {i}" for i in range(20)]
+    (repo / "core.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "core.py"], ts=now - 2 * 86400)
+    _git(repo, ["commit", "-m", "add guard"], ts=now - 2 * 86400, author="OpenSymphony Bot <bot@example.com>")
+
+    _git(repo, ["checkout", "main"], ts=now - 2 * 86400)
+    _git(repo, ["merge", "--no-ff", "agent/feat-guard", "-m", "Merge branch 'agent/feat-guard'"], ts=now - 2 * 86400)
+
+    # 12 小时后人类重写其中 8 行（8 / 20 = 0.40 >= 0.30）
+    reworked = [f"fixed_{i} = {i}" if i < 8 else lines[i] for i in range(20)]
+    (repo / "core.py").write_text("\n".join(reworked) + "\n", encoding="utf-8")
+    _git(repo, ["add", "core.py"], ts=now - 2 * 86400 + 12 * 3600)
+    _git(repo, ["commit", "-m", "manual fix core"], ts=now - 2 * 86400 + 12 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "core.py"
+    assert events[0].human_rework_ratio == 0.4
+    assert events[0].hours_since_agent == 12.0
+
+
+def test_in_place_edit_below_threshold_not_double_counted(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 30 行文件，人类原地改写 6 行：max(6, 6)/30 = 0.20 < 0.30（旧公式 (6+6)/30=0.40 会误报）
+    lines = [f"val_{i} = {i}" for i in range(30)]
+    (repo / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "app.py"], ts=now - 36 * 3600)
+    _git(repo, ["commit", "-m", "[agent] scaffold app"], ts=now - 36 * 3600)
+
+    edited = [f"edited_{i} = {i}" if i < 6 else lines[i] for i in range(30)]
+    (repo / "app.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "app.py"], ts=now - 24 * 3600)
+    _git(repo, ["commit", "-m", "small human tweak"], ts=now - 24 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert events == []
+
+
+def test_rework_outside_48h_window_ignored(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 10 * 86400)
+
+    lines = [f"x_{i} = {i}" for i in range(20)]
+    (repo / "late.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "late.py"], ts=now - 5 * 86400)
+    _git(repo, ["commit", "-m", "[agent] add late"], ts=now - 5 * 86400)
+
+    # 72 小时后大幅重写，超出 48h 窗口不应记为静默接管
+    rewritten = [f"y_{i} = {i}" for i in range(20)]
+    (repo / "late.py").write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    _git(repo, ["add", "late.py"], ts=now - 2 * 86400)
+    _git(repo, ["commit", "-m", "refactor later"], ts=now - 2 * 86400)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert events == []
+
+
+def _agent_module(tmp_path: Path, now: int, name: str, prefix: str, ts: int) -> tuple[Path, list[str]]:
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+    lines = [f"{prefix}_{i} = {i}" for i in range(20)]
+    (repo / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", name], ts=ts)
+    _git(repo, ["commit", "-m", "[agent] add module"], ts=ts)
+    return repo, lines
+
+
+def test_pure_rename_is_not_rework(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo, _ = _agent_module(tmp_path, now, "old_name.py", "r", now - 30 * 3600)
+
+    # 纯 git mv：内容零改动，不得被算成旧文件 100% 删除返工
+    _git(repo, ["mv", "old_name.py", "new_name.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "rename file"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert events == []
+
+
+def test_rename_with_heavy_edit_is_attributed_to_new_path(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo, lines = _agent_module(tmp_path, now, "old_mod.py", "m", now - 30 * 3600)
+
+    # 重命名同时改写 8/20 行 = 0.40
+    edited = [f"human_{i} = {i}" if i < 8 else lines[i] for i in range(20)]
+    _git(repo, ["mv", "old_mod.py", "new_mod.py"], ts=now - 20 * 3600)
+    (repo / "new_mod.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "new_mod.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "rename and rework"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "new_mod.py"
+    assert events[0].human_rework_ratio == 0.4
+    assert events[0].hours_since_agent == 10.0
+
+
+def test_agent_touch_follows_rename_then_later_rework(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo, lines = _agent_module(tmp_path, now, "a_old.py", "f", now - 40 * 3600)
+
+    _git(repo, ["mv", "a_old.py", "a_new.py"], ts=now - 30 * 3600)
+    _git(repo, ["commit", "-m", "rename only"], ts=now - 30 * 3600)
+
+    edited = [f"later_{i} = {i}" if i < 8 else lines[i] for i in range(20)]
+    (repo / "a_new.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "a_new.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "rework after rename"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "a_new.py"
+    assert events[0].human_rework_ratio == 0.4
+    assert events[0].hours_since_agent == 20.0
+
+
+def test_unicode_and_space_paths_parse(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo, lines = _agent_module(tmp_path, now, "中文 模块.py", "u", now - 30 * 3600)
+
+    edited = [f"h_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+    (repo / "中文 模块.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "."], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "rework"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "中文 模块.py"
+    assert events[0].human_rework_ratio == 0.5
+
+
+def test_generated_by_trailer_detects_squash_merge(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    # 模拟人类账号执行 Squash Merge：无 agent 作者名、无 agent/ 标题，仅靠标准 Trailer 识别
+    lines = [f"s_{i} = {i}" for i in range(20)]
+    (repo / "squash.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "squash.py"], ts=now - 24 * 3600)
+    _git(
+        repo,
+        ["commit", "-m", "fix pipeline\n\nGenerated-By: opensymphony-agent"],
+        ts=now - 24 * 3600,
+    )
+
+    # 6 小时后人类返工 10 行（10 / 20 = 0.50）
+    rewritten = [f"human_{i} = {i}" if i < 10 else lines[i] for i in range(20)]
+    (repo / "squash.py").write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    _git(repo, ["add", "squash.py"], ts=now - 18 * 3600)
+    _git(repo, ["commit", "-m", "rewrite pipeline"], ts=now - 18 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0, min_rework_ratio=0.30)
+    assert len(events) == 1
+    assert events[0].file_path == "squash.py"
+    assert events[0].human_rework_ratio == 0.5
