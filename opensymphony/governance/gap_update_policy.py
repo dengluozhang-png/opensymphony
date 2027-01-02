@@ -58,6 +58,7 @@ MIN_DISTINCT_TASKS = 3
 MIN_DISTINCT_COMMITS = 2
 MIN_SPAN_SECONDS = 24 * 3600
 MAX_DEFINITION_LINES = 80
+MAX_DEFINITION_CHARS = 8000
 MIN_NEGATIVE_SAMPLES = 20
 MAX_FP_RATE_DELTA = 0.02
 MIN_RECALL_GAIN = 0.01
@@ -144,12 +145,12 @@ def evaluate_gap_update(proposal: GapRevisionProposal) -> PolicyResult:
             state_hash,
         )
 
-    # Gate 2: 篇幅上限（防纯文本定义越写越宽导致规则漂移）
+    # Gate 2: 篇幅上限（防纯文本定义越写越宽或超长单行导致规则漂移）
     proposed_lines = [ln for ln in proposal.proposed_text.splitlines() if ln.strip()]
-    if len(proposed_lines) > MAX_DEFINITION_LINES:
+    if len(proposed_lines) > MAX_DEFINITION_LINES or len(proposal.proposed_text) > MAX_DEFINITION_CHARS:
         return PolicyResult(
             PolicyVerdict.REJECT_DEFINITION_BLOAT,
-            f"修订后有效行数 {len(proposed_lines)} 超过上限 {MAX_DEFINITION_LINES}，拒绝规则膨胀。",
+            f"修订后篇幅超限（行数 {len(proposed_lines)}/{MAX_DEFINITION_LINES}，字符数 {len(proposal.proposed_text)}/{MAX_DEFINITION_CHARS}），拒绝规则膨胀。",
             state_hash,
         )
 
@@ -169,10 +170,10 @@ def evaluate_gap_update(proposal: GapRevisionProposal) -> PolicyResult:
             state_hash,
         )
 
-    if any(not _is_strict_int(e.timestamp_epoch) or e.timestamp_epoch < 0 for e in proposal.evidences):
+    if any(not _is_strict_int(e.timestamp_epoch) or e.timestamp_epoch <= 0 for e in proposal.evidences):
         return PolicyResult(
             PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE,
-            "存在非负整数以外类型的 timestamp_epoch，触发 Fail-Closed 拒止。",
+            "存在非正整数类型的 timestamp_epoch（含 0 哨兵值），触发 Fail-Closed 拒止。",
             state_hash,
         )
 

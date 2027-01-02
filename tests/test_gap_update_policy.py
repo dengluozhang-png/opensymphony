@@ -6,6 +6,7 @@ import pytest
 
 from opensymphony.governance.gap_update_policy import (
     IMMUTABLE_MARKER,
+    MAX_DEFINITION_CHARS,
     MAX_DEFINITION_LINES,
     MIN_NEGATIVE_SAMPLES,
     MIN_SPAN_SECONDS,
@@ -233,7 +234,7 @@ def test_reject_non_strict_int_negative_sample_count(bad_count: object) -> None:
     assert res.verdict == PolicyVerdict.REJECT_PRECISION_REGRESSION
 
 
-@pytest.mark.parametrize("bad_ts", [False, True, 1_767_225_600.5, -1, -100_000, "1767225600"])
+@pytest.mark.parametrize("bad_ts", [False, True, 1_767_225_600.5, 0, -1, -100_000, "1767225600"])
 def test_reject_non_strict_int_timestamp_epoch(bad_ts: object) -> None:
     ev = list(make_evidences())
     ev[0] = GapEvidence(
@@ -245,6 +246,13 @@ def test_reject_non_strict_int_timestamp_epoch(bad_ts: object) -> None:
     )
     res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, VALID_PROPOSED, tuple(ev), make_metrics()))
     assert res.verdict == PolicyVerdict.REJECT_INSUFFICIENT_RECURRENCE
+
+
+def test_reject_single_line_char_bloat() -> None:
+    huge_line = "x" * (MAX_DEFINITION_CHARS + 1)
+    bloated = f"# v1.1\n{huge_line}\n\n{IMMUTABLE_MARKER}\n" + BASE_DEFINITION.split(IMMUTABLE_MARKER, 1)[1]
+    res = evaluate_gap_update(GapRevisionProposal(BASE_DEFINITION, bloated, make_evidences(), make_metrics()))
+    assert res.verdict == PolicyVerdict.REJECT_DEFINITION_BLOAT
 
 
 def test_mixed_none_and_int_exit_code_on_same_evidence_key_does_not_crash() -> None:

@@ -153,9 +153,10 @@ DEFAULT_SUBJECT_AGENT_REGEX = (
     r"(?i)^(?!revert\b)(?:"
     r"merge pull request #\d+ from [^\s/]+/agent/|"
     r"merge (?:remote-tracking )?branch ['\"](?:[^\s/'\"]+/)?agent/|"
-    r"[^\n]*(?:\[agent\]|bot\]|(?:^|[\s'\"])agent/)"
+    r"[^\n]*(?:\[agent\]|(?:\[|-)bot\]|(?:^|[\s'\"])agent/)"
     r")"
 )
+DEFAULT_SUBJECT_AGENT_PATTERN = re.compile(DEFAULT_SUBJECT_AGENT_REGEX)
 
 
 def is_agent_commit(
@@ -168,7 +169,10 @@ def is_agent_commit(
     identity = f"{commit.author_name} {commit.author_email}"
     if agent_pattern.search(identity):
         return True
-    subj_pat = agent_pattern if subject_pattern is None else subject_pattern
+    if subject_pattern is None:
+        subj_pat = DEFAULT_SUBJECT_AGENT_PATTERN if agent_pattern.pattern == DEFAULT_AGENT_REGEX else agent_pattern
+    else:
+        subj_pat = subject_pattern
     return bool(subj_pat.search(commit.subject))
 
 
@@ -182,12 +186,14 @@ def extract_human_rework(
     agent_regex: str = DEFAULT_AGENT_REGEX,
     subject_agent_regex: str | None = None,
 ) -> list[ReworkEvent]:
+    if not agent_regex:
+        raise ValueError("agent_regex must be a non-empty regular expression")
     commits = parse_git_log(repo_root, since_days=since_days)
     pattern = re.compile(agent_regex)
     if subject_agent_regex is not None:
         subject_pattern = re.compile(r"(?!)") if subject_agent_regex == "" else re.compile(subject_agent_regex)
     elif agent_regex == DEFAULT_AGENT_REGEX:
-        subject_pattern = re.compile(DEFAULT_SUBJECT_AGENT_REGEX)
+        subject_pattern = DEFAULT_SUBJECT_AGENT_PATTERN
     else:
         subject_pattern = pattern
     window_sec = int(window_hours * 3600)

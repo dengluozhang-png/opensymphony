@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 
-from opensymphony.governance.human_rework_extractor import extract_human_rework
+import pytest
+
+from opensymphony.governance.human_rework_extractor import (
+    DEFAULT_AGENT_REGEX,
+    CommitRecord,
+    extract_human_rework,
+    is_agent_commit,
+)
 
 
 def _git(repo: Path, args: list[str], *, ts: int | None = None, author: str = "Human Dev <human@example.com>") -> str:
@@ -320,3 +328,22 @@ def test_custom_agent_regex_controls_subject_matching_exclusively(tmp_path: Path
         subject_agent_regex="",
     )
     assert events_no_subj == []
+
+
+def test_is_agent_commit_two_arg_default_matches_extractor_and_ignores_robot() -> None:
+    pat = re.compile(DEFAULT_AGENT_REGEX)
+    c_os = CommitRecord("a", 1000, "Human Dev", "human@example.com", "fix: opensymphony readme typo", "", {})
+    c_robot = CommitRecord("b", 1000, "Human Dev", "human@example.com", "fix: [robot] icon alignment", "", {})
+    c_bot = CommitRecord("c", 1000, "Human Dev", "human@example.com", "chore: [opensymphony-bot] update", "", {})
+    c_dep = CommitRecord("d", 1000, "Human Dev", "human@example.com", "dependabot[bot]: bump dep", "", {})
+    assert is_agent_commit(c_os, pat) is False
+    assert is_agent_commit(c_robot, pat) is False
+    assert is_agent_commit(c_bot, pat) is True
+    assert is_agent_commit(c_dep, pat) is True
+
+
+def test_empty_agent_regex_raises_value_error(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+    with pytest.raises(ValueError, match="non-empty"):
+        extract_human_rework(repo, agent_regex="")
