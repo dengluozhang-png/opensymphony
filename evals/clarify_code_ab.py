@@ -557,10 +557,12 @@ def _judge_question_live(
     spend_lock: threading.Lock,
     spent_usd: list[float],
     outcome: TaskOutcome,
+    judge_disable_thinking: bool = False,
 ) -> tuple[int, str, str | None]:
     """Match a clarification question against key questions (`-1` on judge failure)."""
     temp = 1.0 if consistency > 1 else 0.0
     needed = (consistency // 2) + 1
+    extra = {"thinking": {"type": "disabled"}} if judge_disable_thinking else None
     for qa in qa_pairs:
         key_q = qa["question"]
         prompt = OFFICIAL_JUDGE_PROMPT.format(key_question=key_q, model_question=model_question)
@@ -574,6 +576,7 @@ def _judge_question_live(
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temp,
                 max_tokens=16,
+                extra_body=extra,
             )
             outcome.judge_prompt_tokens += jpt
             outcome.judge_cached_tokens += jcached
@@ -639,6 +642,7 @@ def run_single_task(
     secrets: Sequence[str],
     worker_max_tokens: int = 4096,
     disable_thinking: bool = False,
+    judge_disable_thinking: bool = False,
 ) -> TaskOutcome:
     t0 = time.monotonic()
     outcome = TaskOutcome(
@@ -746,6 +750,7 @@ def run_single_task(
                 spend_lock=spend_lock,
                 spent_usd=spent_usd,
                 outcome=outcome,
+                judge_disable_thinking=judge_disable_thinking,
             )
             if hit == -1:
                 outcome.judge_error = True
@@ -1036,6 +1041,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--judge-price-out", type=float, default=10.00)
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--judge-disable-thinking", action="store_true")
     parser.add_argument("--max-budget-usd", type=float, default=2.00)
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--export-ccb-dir", type=Path, default=None)
@@ -1150,6 +1156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         secrets=secrets,
                         worker_max_tokens=args.max_tokens,
                         disable_thinking=args.disable_thinking,
+                        judge_disable_thinking=args.judge_disable_thinking,
                     ): task
                     for task in todo_tasks
                 }
