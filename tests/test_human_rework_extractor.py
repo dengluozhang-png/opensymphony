@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -13,6 +14,7 @@ from opensymphony.governance.human_rework_extractor import (
     CommitRecord,
     extract_human_rework,
     is_agent_commit,
+    parse_git_log,
 )
 
 
@@ -498,3 +500,70 @@ def test_merge_commit_does_not_leak_trailers_from_main_history(tmp_path: Path) -
 
     events = extract_human_rework(repo, since_days=30, window_hours=48.0)
     assert events == []
+
+
+def test_merge_commit_with_human_co_author_unions_side_branch_agent_trailer(tmp_path: Path) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+
+    _git(repo, ["checkout", "-b", "feat/co-union"], ts=now - 30 * 3600)
+    lines = [f"u_{i} = {i}" for i in range(40)]
+    (repo / "union.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, ["add", "union.py"], ts=now - 30 * 3600)
+    _git(
+        repo,
+        ["commit", "-m", "feat: add union\n\nCo-Authored-By: opensymphony-agent <agent@example.com>"],
+        ts=now - 30 * 3600,
+    )
+
+    _git(repo, ["checkout", "main"], ts=now - 30 * 3600)
+    # 合并提交本身自带人类 Co-Authored-By（含逗号人名），不得覆盖掉侧分支的 Agent Co-Authored-By
+    _git(
+        repo,
+        [
+            "merge",
+            "--no-ff",
+            "feat/co-union",
+            "-m",
+            "Merge pull request #88 from org/feat/co-union\n\nCo-Authored-By: Doe, John <john@example.com>",
+        ],
+        ts=now - 30 * 3600,
+    )
+
+    parsed = parse_git_log(repo, since_days=30)
+    merge_rec = parsed[-1]
+    assert "Doe, John <john@example.com>" in merge_rec.co_authored_by
+    assert "opensymphony-agent <agent@example.com>" in merge_rec.co_authored_by
+
+    edited = [f"fix_{i} = {i}" if i < 6 else lines[i] for i in range(40)]
+    (repo / "union.py").write_text("\n".join(edited) + "\n", encoding="utf-8")
+    _git(repo, ["add", "union.py"], ts=now - 20 * 3600)
+    _git(repo, ["commit", "-m", "fix: rework union"], ts=now - 20 * 3600)
+
+    events = extract_human_rework(repo, since_days=30, window_hours=48.0)
+    assert len(events) == 1
+    assert events[0].file_path == "union.py"
+    assert events[0].deletion_ratio == 0.15
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"since_days": 0},
+        {"since_days": -1},
+        {"since_days": True},
+        {"window_hours": 0.0},
+        {"window_hours": -5.0},
+        {"window_hours": math.nan},
+        {"min_rework_ratio": -0.1},
+        {"min_rework_ratio": 1.1},
+        {"min_rework_ratio": math.nan},
+        {"min_changed_lines": 0},
+        {"min_changed_lines": True},
+    ],
+)
+def test_invalid_numeric_parameters_raise_value_error(tmp_path: Path, kwargs: dict[str, object]) -> None:
+    now = int(time.time())
+    repo = _init_repo(tmp_path, now - 5 * 86400)
+    with pytest.raises(ValueError):
+        extract_human_rework(repo, **kwargs)  # type: ignore[arg-type]

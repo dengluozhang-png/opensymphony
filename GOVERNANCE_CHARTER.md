@@ -2,7 +2,7 @@
 **Anti-Decay Agent Governance Charter — Theory Layer**
 
 > **定位与性质**：**理论层宪章（Theory Layer / 演化坐标系）**，而非预先强制全量编码的官僚规范。  
-> **实证锚点**：`opensymphony` `main` `2b5b557` + `opensymphony-ablation-paper` `main` `95ce774`（38 份脱敏原始日志）。
+> **实证锚点**：`opensymphony` `main` `e8f4af4`（PR #10/#11 已落地）+ `opensymphony-ablation-paper` `main` `95ce774`（38 份脱敏原始日志）。
 
 ---
 
@@ -57,14 +57,14 @@ flowchart TD
     Meta -.->|"反打误放行"| Telemetry
 ```
 
-### 主仓现状与模块边界对照（`opensymphony` `2b5b557`）
+### 主仓现状与模块边界对照（`opensymphony` `e8f4af4`）
 
 | 内核原语 | 主仓现有模块 | 当前状态与边界说明 |
 |---|---|---|
 | **① 边界与审执分离** | [`defense.py`](opensymphony/governance/defense.py), [`middleware.py`](opensymphony/governance/middleware.py), [`human_safety.py`](opensymphony/governance/human_safety.py) | `部分实现`；尚缺跨家族独立 Judge 的强制绑定 |
 | **② 前置联锁与停线** | `soul-themis`、CI `ruff`/单测、`ast.parse()`（在 `eval/ablation-track1` 分支的 `evals/causal_pitfalls_ab.py`） | `部分实现`；未统一接入主运行时 |
 | **③ 影子盘、预算与熔断** | — | `待涌现`（真实误杀/摩擦痛点触发后再建） |
-| **④ 黑匣子与近失遥测** | [`human_rework_extractor.py`](opensymphony/governance/human_rework_extractor.py) | `已实现`（当前 0 生产调用方，优先只读干跑采基线） |
+| **④ 黑匣子与近失遥测** | [`human_rework_extractor.py`](opensymphony/governance/human_rework_extractor.py) | `已实现`（已完成首轮只读基线干跑与 PR #10/#11 校准，待真实样本累积后接入） |
 | **⑤ 证据准入与对照回测** | [`gap_update_policy.py`](opensymphony/governance/gap_update_policy.py), [`hitl.py`](opensymphony/governance/hitl.py), [`precedent.py`](opensymphony/governance/precedent.py) | `已实现`（0 生产调用方）；[`precedent.py`](opensymphony/governance/precedent.py) 接入前须与 Worker 写路径做信任隔离 |
 | **⑥ 元监督防退化探针** | — | `待涌现`（监督层进入常态化运行后按需挂载） |
 | **存量边界声明** | [`voting.py`](opensymphony/governance/voting.py) | **限定作用域**：仅用于 `P2` / 偏好与架构权衡域，**严禁用于安全红线与事实真伪裁决**（消除与 [`ARCHITECTURE.md`](ARCHITECTURE.md) v0.3 的口径冲突） |
