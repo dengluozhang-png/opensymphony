@@ -239,3 +239,89 @@ def test_cli_mock_and_ccb_export(tmp_path: Path) -> None:
     assert len(exported) == 6
     rec = json.loads(exported[0])
     assert {"id", "task_id", "key_question_num", "hit_dict", "turns", "final_code", "finished"} <= set(rec)
+
+
+def test_extract_code_preserves_non_main_entrypoint() -> None:
+    src = '[CODE]\ndef solve():\n    print(123)\n\nif __name__ == "__main__":\n    solve()\n[/CODE]'
+    kind, code = ccb.parse_turn_response(src)
+    assert kind == "code"
+    assert "if __name__ == \"__main__\":" in code
+    assert "solve()" in code
+    assert "main()" not in code
+
+
+def test_judge_question_live_scans_unmatched_before_already_hit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qa_pairs = [
+        {"question": "Q0 old?", "answer": "A0"},
+        {"question": "Q1 new?", "answer": "A1"},
+    ]
+    seen_prompts: list[str] = []
+
+    def fake_call(**kwargs: object) -> tuple[str, int, int, int, str]:
+        msgs = kwargs["messages"]
+        assert isinstance(msgs, list)
+        prompt = str(msgs[0]["content"])
+        seen_prompts.append(prompt)
+        # Match every question (simulating a broad follow-up covering both Q0 and Q1).
+        return "yes", 10, 0, 1, "stop"
+
+    monkeypatch.setattr(ccb, "_call_chat_completion", fake_call)
+    outcome = ccb.TaskOutcome(
+        task_id="t1", question_id="q1", primary_keyword="Behavior", key_question_num=2
+    )
+    hit, reply, matched = ccb._judge_question_live(
+        model_question="Could you clarify both Q0 and Q1?",
+        qa_pairs=qa_pairs,
+        hit_questions={"Q0 old?"},
+        judge_model="j",
+        judge_base_url="https://example.invalid/v1",
+        judge_api_key="k",
+        consistency=1,
+        judge_price_in=0.0,
+        judge_price_out=0.0,
+        spend_lock=threading.Lock(),
+        spent_usd=[0.0],
+        outcome=outcome,
+    )
+    assert hit == 1
+    assert reply == "A1"
+    assert matched == "Q1 new?"
+    assert len(seen_prompts) == 1
+    assert "Q1 new?" in seen_prompts[0]
+
+
+def test_small_cluster_pooling_in_paired_comparisons() -> None:
+    def _mk(tid: str, kw: str, tkqr: float, ora: float) -> ccb.TaskOutcome:
+        return ccb.TaskOutcome(
+            task_id=tid,
+            question_id=tid,
+            primary_keyword=kw,
+            key_question_num=1,
+            tkqr=tkqr,
+            ora=ora,
+            finished=True,
+        )
+
+    base = [
+        _mk("a1", "Big", 0.0, 0.2),
+        _mk("a2", "Big", 0.0, 0.2),
+        _mk("a3", "Big", 0.0, 0.2),
+        _mk("s1", "TinyA", 0.0, 0.5),
+        _mk("s2", "TinyB", 0.0, 0.5),
+    ]
+    cand = [
+        _mk("a1", "Big", 1.0, 0.8),
+        _mk("a2", "Big", 1.0, 0.8),
+        _mk("a3", "Big", 1.0, 0.8),
+        _mk("s1", "TinyA", 0.0, 0.2),
+        _mk("s2", "TinyB", 0.0, 0.9),
+    ]
+    comps = ccb.paired_comparisons({"bare": base, "v02_themis": cand}, "bare", min_cluster_size=3)
+    c = comps["v02_themis_vs_bare"]
+    assert c["n_clusters"] == 3
+    assert c["n_clusters_pooled"] == 2
+    assert "tkqr_cluster_pooled_sign_p_holm" in c
+    assert "ora_cluster_pooled_sign_p_holm" in c
+

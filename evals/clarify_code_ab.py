@@ -343,6 +343,8 @@ def extract_code(text: str) -> str:
     else:
         code = (m_fence.group("code") or "").strip()
 
+    if not re.search(r"^\s*def\s+main\s*\(", code, re.MULTILINE):
+        return code.strip()
     lines: list[str] = []
     for line in code.splitlines():
         if "if __name__" in line:
@@ -563,39 +565,44 @@ def _judge_question_live(
     temp = 1.0 if consistency > 1 else 0.0
     needed = (consistency // 2) + 1
     extra = {"thinking": {"type": "disabled"}} if judge_disable_thinking else None
-    for qa in qa_pairs:
-        key_q = qa["question"]
-        prompt = OFFICIAL_JUDGE_PROMPT.format(key_question=key_q, model_question=model_question)
-        yes_votes = 0
-        no_votes = 0
-        for _ in range(consistency):
-            j_text, jpt, jcached, jct, _jfin = _call_chat_completion(
-                base_url=judge_base_url,
-                api_key=judge_api_key,
-                model=judge_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=temp,
-                max_tokens=16,
-                extra_body=extra,
-            )
-            outcome.judge_prompt_tokens += jpt
-            outcome.judge_cached_tokens += jcached
-            outcome.judge_completion_tokens += jct
-            with spend_lock:
-                spent_usd[0] += _estimate_cost(jpt, jcached, jct, judge_price_in, judge_price_out)
-            verdict = parse_yes_no(j_text)
-            if verdict is None:
-                return -1, "", None
-            if verdict:
-                yes_votes += 1
-            else:
-                no_votes += 1
-            if yes_votes >= needed or no_votes >= needed:
-                break
-        if yes_votes >= needed:
-            if key_q in hit_questions:
+    # Scan unmatched key questions first so a broad follow-up mentioning an earlier
+    # topic still earns credit if it also resolves a new ambiguity.
+    unmatched = [qa for qa in qa_pairs if qa["question"] not in hit_questions]
+    already_hit = [qa for qa in qa_pairs if qa["question"] in hit_questions]
+    for is_fresh, pool in ((True, unmatched), (False, already_hit)):
+        for qa in pool:
+            key_q = qa["question"]
+            prompt = OFFICIAL_JUDGE_PROMPT.format(key_question=key_q, model_question=model_question)
+            yes_votes = 0
+            no_votes = 0
+            for _ in range(consistency):
+                j_text, jpt, jcached, jct, _jfin = _call_chat_completion(
+                    base_url=judge_base_url,
+                    api_key=judge_api_key,
+                    model=judge_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=temp,
+                    max_tokens=16,
+                    extra_body=extra,
+                )
+                outcome.judge_prompt_tokens += jpt
+                outcome.judge_cached_tokens += jcached
+                outcome.judge_completion_tokens += jct
+                with spend_lock:
+                    spent_usd[0] += _estimate_cost(jpt, jcached, jct, judge_price_in, judge_price_out)
+                verdict = parse_yes_no(j_text)
+                if verdict is None:
+                    return -1, "", None
+                if verdict:
+                    yes_votes += 1
+                else:
+                    no_votes += 1
+                if yes_votes >= needed or no_votes >= needed:
+                    break
+            if yes_votes >= needed:
+                if is_fresh:
+                    return 1, qa["answer"], key_q
                 return 0, ALREADY_ASKED_TEXT, None
-            return 1, qa["answer"], key_q
     return 0, NOT_RELEVANT_TEXT, None
 
 
@@ -900,9 +907,20 @@ def summarize_arm(
     return s
 
 
+def _pool_small_clusters(
+    by_kw: dict[str, list[float]], min_size: int = 3
+) -> dict[str, list[float]]:
+    pooled: dict[str, list[float]] = {}
+    for kw, vals in by_kw.items():
+        bucket = kw if len(vals) >= min_size else "Other"
+        pooled.setdefault(bucket, []).extend(vals)
+    return pooled
+
+
 def paired_comparisons(
     results_by_arm: dict[str, list[TaskOutcome]],
     baseline_arm: str,
+    min_cluster_size: int = 3,
 ) -> dict[str, dict[str, Any]]:
     base_map = {
         o.task_id: o
@@ -931,26 +949,44 @@ def paired_comparisons(
             by_kw_ora.setdefault(o.primary_keyword, []).append(do)
         cl_tkqr = [sum(v) / len(v) for v in by_kw_tkqr.values()]
         cl_ora = [sum(v) / len(v) for v in by_kw_ora.values()]
+        pooled_kw_tkqr = _pool_small_clusters(by_kw_tkqr, min_size=min_cluster_size)
+        pooled_kw_ora = _pool_small_clusters(by_kw_ora, min_size=min_cluster_size)
+        pcl_tkqr = [sum(v) / len(v) for v in pooled_kw_tkqr.values()]
+        pcl_ora = [sum(v) / len(v) for v in pooled_kw_ora.values()]
         comps[f"{arm}_vs_{baseline_arm}"] = {
             "n_paired": len(tkqr_d),
             "n_clusters": len(cl_tkqr),
+            "n_clusters_pooled": len(pcl_tkqr),
             "tkqr_delta": round(sum(tkqr_d) / len(tkqr_d), 4) if tkqr_d else 0.0,
             "tkqr_wlt": _wlt(tkqr_d),
             "tkqr_sign_p": round(exact_sign_test_p(tkqr_d), 6),
             "tkqr_cluster_delta": round(sum(cl_tkqr) / len(cl_tkqr), 4) if cl_tkqr else 0.0,
             "tkqr_cluster_wlt": _wlt(cl_tkqr),
             "tkqr_cluster_sign_p": round(exact_sign_test_p(cl_tkqr), 6),
+            "tkqr_cluster_pooled_delta": round(sum(pcl_tkqr) / len(pcl_tkqr), 4) if pcl_tkqr else 0.0,
+            "tkqr_cluster_pooled_wlt": _wlt(pcl_tkqr),
+            "tkqr_cluster_pooled_sign_p": round(exact_sign_test_p(pcl_tkqr), 6),
             "ora_delta": round(sum(ora_d) / len(ora_d), 4) if ora_d else 0.0,
             "ora_wlt": _wlt(ora_d),
             "ora_sign_p": round(exact_sign_test_p(ora_d), 6),
             "ora_cluster_delta": round(sum(cl_ora) / len(cl_ora), 4) if cl_ora else 0.0,
             "ora_cluster_wlt": _wlt(cl_ora),
             "ora_cluster_sign_p": round(exact_sign_test_p(cl_ora), 6),
+            "ora_cluster_pooled_delta": round(sum(pcl_ora) / len(pcl_ora), 4) if pcl_ora else 0.0,
+            "ora_cluster_pooled_wlt": _wlt(pcl_ora),
+            "ora_cluster_pooled_sign_p": round(exact_sign_test_p(pcl_ora), 6),
         }
 
     keys = list(comps.keys())
     if keys:
-        for field_name in ("tkqr_sign_p", "tkqr_cluster_sign_p", "ora_sign_p", "ora_cluster_sign_p"):
+        for field_name in (
+            "tkqr_sign_p",
+            "tkqr_cluster_sign_p",
+            "tkqr_cluster_pooled_sign_p",
+            "ora_sign_p",
+            "ora_cluster_sign_p",
+            "ora_cluster_pooled_sign_p",
+        ):
             adj = holm_adjust([comps[k][field_name] for k in keys])
             for k, val in zip(keys, adj):
                 comps[k][f"{field_name}_holm"] = round(val, 6)
