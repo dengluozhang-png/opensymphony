@@ -22,4 +22,4 @@
 - Post-task retrospective / memory hygiene / Feature Map format → `ops-protocol`
 
 ## References
-- Architecture: `ARCHITECTURE.md` | Contributing: `CONTRIBUTING.md` | CI: `.github/workflows/ci.yml`
+- Architecture: `ARCHITECTURE.md` | Governance Charter: `GOVERNANCE_CHARTER.md` | Contributing: `CONTRIBUTING.md` | CI: `.github/workflows/ci.yml`
